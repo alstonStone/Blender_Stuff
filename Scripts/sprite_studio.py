@@ -1,43 +1,96 @@
-"""Sprite Studio: render a .blend model from 8 directions for 2D games.
-Open in Blender's Text Editor, press Run Script, then press N in the 3D View."""
-import bpy, os, math
+"""
+SPRITE STUDIO 2.0 - render a Blender model from 8 directions for a 2D game.
+
+HOW TO USE
+  1. Open this file in Blender's Text Editor and press Run Script.
+     Press N in the 3D View and open the "Sprites" tab. Save your studio .blend.
+  2. Click "Set Up Studio" (once).
+  3. Pick your model's .blend file and click "Import Model".
+  4. Pick the Art Resolution (pixels per meter). Use the SAME value for the whole game.
+  5. Tick the animations to capture, then click "Render 8 Directions".
+
+MODEL RULES
+  * The model must face -Y (the front you see in Blender's numpad-1 view).
+  * 1 Blender unit = 1 meter, so scale is correct.
+  * Pin point = the model's origin. Put it on the floor, between the feet.
+  * Animations should be "in place" (no walking away from the origin).
+
+OUTPUT (in the folder you choose)
+  <name>/<name>_<animation>_sheet.png     rows = S, SE, E, NE, N, NW, W, SW
+                                          columns = animation frames
+  <name>/<animation>/...png               individual frames (optional)
+  <name>/<name>_sprite_data.json          sizes, fps, row order for Godot
+The pin point is always the exact center of every frame.
+"""
+import bpy, os, re, json, math, shutil, tempfile
 import numpy as np
-from mathutils import Vector, Matrix
+from mathutils import Vector
 
-# Sprite sheet row order. The model must face -Y (Blender's "Front" view).
 DIRS = ["S", "SE", "E", "NE", "N", "NW", "W", "SW"]
+GEO_TYPES = {"MESH", "CURVE", "SURFACE", "FONT", "META"}
 
-def studio_collection(scene, name):
-    col = scene.collection.children.get(name)
-    if not col:
-        col = bpy.data.collections.new(name)
-        scene.collection.children.link(col)
-    return col
+ART_LEVELS = [
+    ("16", "16 px per meter", "A 1 m cube is about 16 px wide"),
+    ("32", "32 px per meter", "A 1 m cube is about 32 px wide"),
+    ("64", "64 px per meter", "A 1 m cube is about 64 px wide"),
+    ("128", "128 px per meter", "A 1 m cube is about 128 px wide"),
+    ("256", "256 px per meter", "A 1 m cube is about 256 px wide"),
+    ("512", "512 px per meter", "A 1 m cube is about 512 px wide"),
+    ("CUSTOM", "Custom...", "Type your own pixels per meter"),
+]
+PIN_MODES = [
+    ("WORLD", "File Origin (0,0,0)", "Pin at the world origin of the model's file"),
+    ("ROOT", "Root Object's Origin", "Pin at the origin of the model's top parent object (e.g. the armature)"),
+    ("CENTER", "Floor Center of Model", "Pin at the middle of the model's footprint, on its lowest point"),
+]
 
-def empty(col, name):
-    ob = bpy.data.objects.new(name, None)
-    col.objects.link(ob)
-    return ob
+def safe(name):
+    return re.sub(r"[^A-Za-z0-9_\-]+", "_", name).strip("_") or "sprite"
 
-def update_camera(scene):
+def get_ppm(p):
+    return float(p.custom_ppm if p.art_res == "CUSTOM" else p.art_res)
+
+# ---------------------------------------------------------------- scene helpers
+def studio_ready(scene):
+    if not scene.camera or not scene.camera.name.startswith("SpriteCam"):
+        raise RuntimeError("Click '1. Set Up Studio' first")
+
+def apply_camera(scene, w, h):
     p = scene.sprite
     cam = scene.camera
-    el = math.radians(p.elevation)
-    cam.location = (0, -20 * math.cos(el), 20 * math.sin(el))
+    el = math.radians(p.tilt)
+    cam.location = (0, -50 * math.cos(el), 50 * math.sin(el))
     cam.rotation_euler = (math.radians(90) - el, 0, 0)
-    cam.data.ortho_scale = p.frame_size / p.pixels_per_meter
-    cam.data.shift_y = 0.5 - p.foot_height   # keeps the feet on the same pixel
+    d = cam.data
+    d.type = "ORTHO"
+    d.ortho_scale = max(w, h) / get_ppm(p)      # exactly 1 pixel = 1/ppm meters
+    d.shift_x = d.shift_y = 0                  # camera looks straight at the pin
+    d.clip_start, d.clip_end = 0.1, 200
     r = scene.render
-    r.resolution_x = r.resolution_y = p.frame_size
-    r.resolution_percentage = 100
+    r.resolution_x, r.resolution_y, r.resolution_percentage = w, h, 100
+    r.pixel_aspect_x = r.pixel_aspect_y = 1
+
+def mark_stale(self, context):
+    self.info = "Settings changed. Click 'Analyze Model' to update the numbers."
+
+def on_tilt(self, context):
+    mark_stale(self, context)
+    sc = context.scene
+    if sc.camera and sc.camera.name.startswith("SpriteCam"):
+        apply_camera(sc, self.frame_w or 128, self.frame_h or 128)
+
+def on_pin(self, context):
+    mark_stale(self, context)
+    if self.offset:
+        apply_pin(context.scene)
 
 def setup_studio(scene):
     for ob in list(scene.collection.all_objects):
         if ob.type in {"CAMERA", "LIGHT"} or ob.name == "Cube":
             bpy.data.objects.remove(ob)
-    rig = studio_collection(scene, "Studio")
+    rig = bpy.data.collections.new("Studio")
+    scene.collection.children.link(rig)
     cam = bpy.data.objects.new("SpriteCam", bpy.data.cameras.new("SpriteCam"))
-    cam.data.type = "ORTHO"
     rig.objects.link(cam)
     scene.camera = cam
     sun = bpy.data.objects.new("SpriteSun", bpy.data.lights.new("SpriteSun", "SUN"))
@@ -57,36 +110,144 @@ def setup_studio(scene):
             break
         except TypeError:
             pass
-    scene.render.film_transparent = True
-    scene.render.image_settings.file_format = "PNG"
-    scene.render.image_settings.color_mode = "RGBA"
+    r = scene.render
+    r.film_transparent = True
+    r.image_settings.file_format = "PNG"
+    r.image_settings.color_mode = "RGBA"
     scene.view_settings.view_transform = "Standard"
-    update_camera(scene)
+    p = scene.sprite
+    apply_camera(scene, p.frame_w or 128, p.frame_h or 128)
 
 def clear_subject(scene):
-    col = scene.sprite.subject
-    if col:
-        for ob in list(col.objects):
+    p = scene.sprite
+    for it in p.animations:
+        if it.action:
+            bpy.data.actions.remove(it.action)
+    p.animations.clear()
+    if p.subject:
+        for ob in list(p.subject.objects):
             bpy.data.objects.remove(ob)
-        bpy.data.orphans_purge(do_recursive=True)
+    p.turntable = p.offset = None
+    bpy.data.orphans_purge(do_recursive=True)
 
-def corners(scene):
-    """World-space bounding box corners of every visible mesh, at the current frame."""
+def apply_pin(scene):
+    p = scene.sprite
+    pin = {"WORLD": Vector((0, 0, 0)), "ROOT": Vector(p.pin_root),
+           "CENTER": Vector(p.pin_center)}[p.pin_mode]
+    p.offset.location = -pin
+    bpy.context.view_layer.update()
+    return pin
+
+# ---------------------------------------------------------------- geometry
+def world_points(objs):
+    """All visible vertices (world space, pin at origin) at the current frame."""
     bpy.context.view_layer.update()
     deps = bpy.context.evaluated_depsgraph_get()
-    pts = []
-    for ob in scene.sprite.subject.objects:
-        if ob.type in {"MESH", "CURVE", "FONT", "SURFACE", "META"} and not ob.hide_render:
-            ev = ob.evaluated_get(deps)
-            pts += [ev.matrix_world @ Vector(c) for c in ev.bound_box]
-    return pts
+    chunks = []
+    for ob in objs:
+        if ob.hide_render or ob.type not in GEO_TYPES:
+            continue
+        ev = ob.evaluated_get(deps)
+        try:
+            me = ev.to_mesh()
+        except RuntimeError:
+            continue
+        if me is None:
+            continue
+        n = len(me.vertices)
+        if n:
+            co = np.empty(n * 3, dtype=np.float32)
+            me.vertices.foreach_get("co", co)
+            m = np.array(ev.matrix_world, dtype=np.float64)
+            chunks.append(co.reshape(n, 3).astype(np.float64) @ m[:3, :3].T + m[:3, 3])
+        ev.to_mesh_clear()
+    return np.concatenate(chunks) if chunks else np.zeros((0, 3))
 
+# ---------------------------------------------------------------- animation switching
+def _slot_ident(ob):
+    ad = ob.animation_data
+    slot = getattr(ad, "action_slot", None) if ad else None
+    return slot.identifier if slot else None
+
+def set_action(ob, act, ident=None):
+    ad = ob.animation_data or ob.animation_data_create()
+    ad.action = act
+    if act is None or not hasattr(ad, "action_slot"):
+        return
+    try:
+        suitable = list(ad.action_suitable_slots)
+    except AttributeError:
+        suitable = list(act.slots)
+    if not suitable:
+        return
+    if ident:
+        for s in suitable:
+            if s.identifier == ident:
+                ad.action_slot = s
+                return
+    cur = ad.action_slot
+    if cur and cur.identifier in {s.identifier for s in suitable}:
+        return
+    ad.action_slot = next((s for s in suitable if s.identifier == "OB" + ob.name), suitable[0])
+
+class ActionSwap:
+    """Switches which action plays, and puts everything back afterwards."""
+    def __init__(self, objs):
+        self.objs = objs
+        self.snap = {o: (o.animation_data.action, _slot_ident(o))
+                     for o in objs if o.animation_data}
+
+    def restore(self):
+        for o, (act, ident) in self.snap.items():
+            try:
+                set_action(o, act, ident)
+            except Exception:
+                pass
+
+    def apply(self, act):
+        self.restore()
+        if act is None:
+            return True
+        owners = [o for o, (a, _) in self.snap.items() if a is act]
+        if not owners:
+            owners = [o for o in self.objs if o.type == "ARMATURE"]
+        if not owners:
+            owners = [o for o, (a, _) in self.snap.items() if a][:1]
+        if not owners:
+            owners = [o for o in self.objs if o.type in GEO_TYPES and not o.hide_render][:1]
+        ok = False
+        for o in owners:
+            try:
+                set_action(o, act)
+                ok = True
+            except Exception:
+                pass
+        return ok
+
+def frames_for(p, it):
+    if it.action is None or it.frame_end <= it.frame_start:
+        return [it.frame_start]
+    stop = it.frame_end if p.loop else it.frame_end + 1
+    return list(range(it.frame_start, stop, p.capture_step)) or [it.frame_start]
+
+# ---------------------------------------------------------------- import
 def import_model(scene, path):
+    p = scene.sprite
     clear_subject(scene)
-    col = scene.sprite.subject = studio_collection(scene, "Subject")
+    if p.subject and p.subject.name in scene.collection.children:
+        col = p.subject
+    else:
+        col = bpy.data.collections.new("Subject")
+        scene.collection.children.link(col)
+    p.subject = col
+
     with bpy.data.libraries.load(path, link=False) as (src, dst):
         dst.scenes = src.scenes[:1]
+        dst.actions = list(src.actions)
+    if not dst.scenes:
+        raise RuntimeError("That file has no scene")
     loaded = dst.scenes[0]
+    actions = [a for a in dst.actions if a]
 
     visible = set()
     def walk(layer):
@@ -97,99 +258,250 @@ def import_model(scene, path):
             walk(child)
     walk(loaded.view_layers[0].layer_collection)
 
-    objs = [o for o in loaded.collection.all_objects if o.type not in {"CAMERA", "LIGHT"}]
-    for ob in objs:
+    objs = []
+    for ob in list(loaded.collection.all_objects):
+        if ob.type in {"CAMERA", "LIGHT"}:
+            bpy.data.objects.remove(ob)
+            continue
         col.objects.link(ob)
         ob.hide_render = ob not in visible
         ob.hide_viewport = False
+        objs.append(ob)
+    static_frame = loaded.frame_current
     scene.frame_start, scene.frame_end = loaded.frame_start, loaded.frame_end
-    scene.render.fps = loaded.render.fps
+    scene.render.fps, scene.render.fps_base = loaded.render.fps, loaded.render.fps_base
     bpy.data.scenes.remove(loaded)
-    scene.frame_set(scene.frame_start)
+    scene.frame_set(static_frame)
 
-    turntable, offset = empty(col, "TurnTable"), empty(col, "CenterOffset")
+    turntable = bpy.data.objects.new("TurnTable", None)
+    offset = bpy.data.objects.new("PinOffset", None)
+    col.objects.link(turntable)
+    col.objects.link(offset)
     offset.parent = turntable
-    scene.sprite.turntable = turntable
-    for ob in objs:
-        if ob.parent is None or ob.parent not in objs:
-            ob.parent = offset
-    pts = corners(scene)
-    if not pts:
+    p.turntable, p.offset = turntable, offset
+    roots = [o for o in objs if o.parent is None or o.parent not in objs]
+    for ob in roots:
+        ob.parent = offset
+    bpy.context.view_layer.update()
+
+    pts = world_points(objs)
+    if len(pts) == 0:
+        clear_subject(scene)
         raise RuntimeError("No visible meshes found in that file")
-    lo = [min(v[i] for v in pts) for i in range(3)]
-    hi = [max(v[i] for v in pts) for i in range(3)]
-    offset.location = (-(lo[0] + hi[0]) / 2, -(lo[1] + hi[1]) / 2, -lo[2])
-    scene.sprite.name = os.path.splitext(os.path.basename(path))[0]
+    lo, hi = pts.min(0), pts.max(0)
+    p.pin_center = ((lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, lo[2])
+    pool = [r for r in roots if r.type == "ARMATURE"] or roots
+    root = max(pool, key=lambda r: len(r.children_recursive))
+    p.pin_root = root.matrix_world.translation
+    apply_pin(scene)
 
-def clipped(scene):
-    """True if any bounding box corner falls outside the frame."""
-    p = scene.sprite
-    size = p.frame_size / p.pixels_per_meter
-    el = math.radians(p.elevation)
-    up = Vector((0, math.sin(el), math.cos(el)))
-    low = -p.foot_height * size
-    return any(abs(v.x) > size / 2 or not low <= v.dot(up) <= low + size
-               for v in corners(scene))
+    p.animations.clear()
+    st = p.animations.add()
+    st.name, st.enabled = "Static Pose", not actions
+    st.frame_start = st.frame_end = static_frame
+    for a in sorted(actions, key=lambda a: a.name):
+        it = p.animations.add()
+        it.name, it.action, it.enabled = a.name, a, True
+        s, e = a.frame_range
+        it.frame_start, it.frame_end = int(round(s)), int(round(e))
+    p.sprite_name = safe(os.path.splitext(os.path.basename(path))[0])
 
-def render_sprites(scene):
+# ---------------------------------------------------------------- analysis
+def analyze(scene):
+    """Measures the model in every direction/frame and finds the smallest frame that fits."""
     p = scene.sprite
+    studio_ready(scene)
+    if not p.turntable or not p.subject:
+        raise RuntimeError("No model loaded. Click '2. Import Model'")
+    jobs = [(it, frames_for(p, it)) for it in p.animations if it.enabled]
+    if not jobs:
+        raise RuntimeError("Tick at least one animation to capture")
+    pin = apply_pin(scene)
+    ppm, el, pad = get_ppm(p), math.radians(p.tilt), p.padding
+    objs = list(p.subject.objects)
+    swap, old_frame = ActionSwap(objs), scene.frame_current
+    ang = np.radians(np.arange(8) * 45.0)
+    c, s = np.cos(ang), np.sin(ang)
+    half_w = half_h = 0.0
+    lo, hi = np.full(3, 1e9), np.full(3, -1e9)
+    notes = []
+    try:
+        for it, frames in jobs:
+            if not swap.apply(it.action):
+                notes.append(f"! Could not play '{it.name}'")
+            first = None
+            drift = 0.0
+            for f in frames:
+                scene.frame_set(f)
+                pts = world_points(objs)
+                if len(pts) == 0:
+                    continue
+                X, Y, Z = pts.T
+                sx = X[:, None] * c - Y[:, None] * s
+                sy = (X[:, None] * s + Y[:, None] * c) * math.sin(el) + Z[:, None] * math.cos(el)
+                half_w = max(half_w, float(np.abs(sx).max()))
+                half_h = max(half_h, float(np.abs(sy).max()))
+                lo, hi = np.minimum(lo, pts.min(0)), np.maximum(hi, pts.max(0))
+                cen = pts[:, :2].mean(0)
+                first = cen if first is None else first
+                drift = max(drift, float(np.linalg.norm(cen - first)))
+            if it.action and drift > 0.25 * max(hi[2] - lo[2], 0.1):
+                notes.append(f"! '{it.name}' drifts {drift:.2f} m from the pin. Use in-place animation")
+    finally:
+        swap.restore()
+        scene.frame_set(old_frame)
+    if half_w == 0 and half_h == 0:
+        raise RuntimeError("No visible geometry to capture")
+
+    w = 2 * (math.ceil(half_w * ppm + 1e-4) + pad)
+    h = 2 * (math.ceil(half_h * ppm + 1e-4) + pad)
+    if p.lock_frame:
+        w, h = max(w, p.locked_w), max(h, p.locked_h)
+    size = hi - lo
+    height = max(size[2], 0.01)
+    if abs(lo[2]) > 0.02 * height + 0.01:
+        notes.append(f"Note: pin is {abs(lo[2]):.2f} m {'above' if lo[2] < 0 else 'below'} the lowest point")
+    if math.hypot((lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2) > 0.25 * max(size[0], size[1]) + 0.05:
+        notes.append("Note: pin is off-center from the model's footprint")
+    for it, frames in jobs:
+        if len(frames) * w > 16384 or 8 * h > 16384:
+            notes.append(f"! Sheet '{it.name}' is over 16384 px. Raise 'Capture Every Nth Frame'")
+    lines = [f"Model: {size[0]:.2f} x {size[1]:.2f} x {size[2]:.2f} m (W x D x H)",
+             f"In pixels: {size[0]*ppm:.0f} x {size[1]*ppm:.0f} x {size[2]*ppm:.0f} px",
+             f"Frame: {w} x {h} px, pin at ({w//2}, {h//2})"]
+    for it, frames in jobs:
+        lines.append(f"Sheet '{it.name}': {len(frames)*w} x {8*h} px ({len(frames)} fr)")
+    lines += notes
+    return {"w": w, "h": h, "jobs": jobs, "text": "\n".join(lines), "ppm": ppm}
+
+def run_analysis(scene):
+    p = scene.sprite
+    try:
+        res = analyze(scene)
+    except RuntimeError as e:
+        p.info = str(e)
+        raise
+    p.frame_w, p.frame_h, p.info = res["w"], res["h"], res["text"]
+    apply_camera(scene, res["w"], res["h"])
+    return res
+
+# ---------------------------------------------------------------- rendering
+def render_sprites(context):
+    scene = context.scene
+    p = scene.sprite
+    res = run_analysis(scene)
+    w, h, ppm = res["w"], res["h"], res["ppm"]
+    r = scene.render
+    r.film_transparent = True
+    r.filter_size = 0.0 if p.sharp_edges else 1.5
+    name = safe(p.sprite_name)
+    base = os.path.join(bpy.path.abspath(p.output_dir), name)
+    os.makedirs(base, exist_ok=True)
+    tmp = None if p.save_frames else tempfile.mkdtemp()
+    total = sum(len(fr) * 8 for _, fr in res["jobs"])
+    wm = context.window_manager
+    wm.progress_begin(0, total)
+    done = 0
+    objs = list(p.subject.objects)
+    swap, old_frame, old_path = ActionSwap(objs), scene.frame_current, r.filepath
     turntable = p.turntable
-    if not turntable or not p.subject or not corners(scene):
-        raise RuntimeError("No model loaded. Click '2. Import Model' and check it appears in the viewport")
-    update_camera(scene)
-    frames = (list(range(scene.frame_start, scene.frame_end + 1, p.frame_step))
-              if p.animated else [scene.frame_current])
-    out = os.path.join(bpy.path.abspath(p.output_dir), p.name)
-    os.makedirs(out, exist_ok=True)
-    n = p.frame_size
-    sheet = np.zeros((n * len(DIRS), n * len(frames), 4), dtype=np.float32)
-    warn = False
-    start_frame = scene.frame_current
-    for row, direction in enumerate(DIRS):
-        turntable.rotation_euler.z = math.radians(45 * row)
-        for i, frame in enumerate(frames):
-            scene.frame_set(frame)
-            warn = clipped(scene) or warn
-            file = os.path.join(out, f"{p.anim_name}_{direction}_{i:03d}.png")
-            scene.render.filepath = file
-            bpy.ops.render.render(write_still=True)
-            img = bpy.data.images.load(file, check_existing=False)
-            buf = np.empty(n * n * 4, dtype=np.float32)
-            img.pixels.foreach_get(buf)
+    fps = r.fps / r.fps_base / p.capture_step
+    json_path = os.path.join(base, f"{name}_sprite_data.json")
+    data = {}
+    if os.path.isfile(json_path):
+        with open(json_path) as fh:
+            data = json.load(fh)
+    data.update({"sprite": name, "pixels_per_meter": ppm, "camera_tilt_degrees": p.tilt,
+                 "directions_row_order": DIRS, "pin_pixel_is_frame_center": True})
+    data.setdefault("animations", {})
+    try:
+        for it, frames in res["jobs"]:
+            swap.apply(it.action)
+            aname = safe(it.name)
+            folder = os.path.join(tmp or base, aname)
+            os.makedirs(folder, exist_ok=True)
+            sheet = np.zeros((h * 8, w * len(frames), 4), dtype=np.float32)
+            for row, dname in enumerate(DIRS):
+                turntable.rotation_euler.z = math.radians(45 * row)
+                for i, f in enumerate(frames):
+                    scene.frame_set(f)
+                    file = os.path.join(folder, f"{name}_{aname}_{dname}_{i:03d}.png")
+                    r.filepath = file
+                    bpy.ops.render.render(write_still=True)
+                    img = bpy.data.images.load(file, check_existing=False)
+                    buf = np.empty(w * h * 4, dtype=np.float32)
+                    img.pixels.foreach_get(buf)
+                    bpy.data.images.remove(img)
+                    y = (7 - row) * h              # Blender images start at the bottom
+                    sheet[y:y + h, i * w:(i + 1) * w] = buf.reshape(h, w, 4)
+                    done += 1
+                    wm.progress_update(done)
+            turntable.rotation_euler.z = 0
+            sheet_name = f"{name}_{aname}_sheet.png"
+            img = bpy.data.images.new("sheet", w * len(frames), h * 8, alpha=True)
+            img.pixels.foreach_set(sheet.ravel())
+            img.filepath_raw = os.path.join(base, sheet_name)
+            img.file_format = "PNG"
+            img.save()
             bpy.data.images.remove(img)
-            y = (len(DIRS) - 1 - row) * n     # Blender images start at the bottom
-            sheet[y:y + n, i * n:(i + 1) * n] = buf.reshape(n, n, 4)
-    turntable.rotation_euler.z = 0
-    scene.frame_set(start_frame)
-    img = bpy.data.images.new("sheet", n * len(frames), n * len(DIRS), alpha=True)
-    img.pixels.foreach_set(sheet.ravel())
-    img.filepath_raw = os.path.join(out, f"{p.name}_{p.anim_name}_sheet.png")
-    img.file_format = "PNG"
-    img.save()
-    bpy.data.images.remove(img)
-    return warn, img_info(len(frames))
+            data["animations"][aname] = {
+                "sheet": sheet_name, "frames": len(frames), "rows": 8,
+                "frame_width": w, "frame_height": h, "fps": round(fps, 3), "loop": p.loop}
+        data["frame_width"], data["frame_height"] = w, h
+        with open(json_path, "w") as fh:
+            json.dump(data, fh, indent=2)
+    finally:
+        turntable.rotation_euler.z = 0
+        swap.restore()
+        scene.frame_set(old_frame)
+        r.filepath = old_path
+        wm.progress_end()
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+    if p.lock_frame:
+        p.locked_w, p.locked_h = w, h
+    return base
 
-def img_info(columns):
-    return f"{columns} columns x {len(DIRS)} rows"
-
-def on_change(self, context):
-    if context.scene.camera and context.scene.camera.name.startswith("SpriteCam"):
-        update_camera(context.scene)
+# ---------------------------------------------------------------- properties
+class SpriteAnim(bpy.types.PropertyGroup):
+    action: bpy.props.PointerProperty(type=bpy.types.Action)
+    enabled: bpy.props.BoolProperty(name="Capture", default=True, update=mark_stale)
+    frame_start: bpy.props.IntProperty(name="From frame", update=mark_stale)
+    frame_end: bpy.props.IntProperty(name="To frame", update=mark_stale)
 
 class SpriteProps(bpy.types.PropertyGroup):
     subject: bpy.props.PointerProperty(type=bpy.types.Collection)
     turntable: bpy.props.PointerProperty(type=bpy.types.Object)
-    model_path: bpy.props.StringProperty(name="Model", subtype="FILE_PATH")
-    output_dir: bpy.props.StringProperty(name="Output", subtype="DIR_PATH", default="//sprites/")
-    name: bpy.props.StringProperty(name="Name", default="model")
-    anim_name: bpy.props.StringProperty(name="Animation", default="idle")
-    frame_size: bpy.props.IntProperty(name="Frame size (px)", default=128, min=8, max=2048, update=on_change)
-    pixels_per_meter: bpy.props.FloatProperty(name="Pixels per meter", default=48, min=1, update=on_change)
-    elevation: bpy.props.FloatProperty(name="Camera angle", default=45, min=0, max=90, update=on_change)
-    foot_height: bpy.props.FloatProperty(name="Feet height in frame", default=0.25, min=0, max=1, update=on_change)
-    animated: bpy.props.BoolProperty(name="Render animation", default=False)
-    frame_step: bpy.props.IntProperty(name="Every Nth frame", default=2, min=1)
+    offset: bpy.props.PointerProperty(type=bpy.types.Object)
+    animations: bpy.props.CollectionProperty(type=SpriteAnim)
+    pin_root: bpy.props.FloatVectorProperty(size=3)
+    pin_center: bpy.props.FloatVectorProperty(size=3)
+    frame_w: bpy.props.IntProperty()
+    frame_h: bpy.props.IntProperty()
+    locked_w: bpy.props.IntProperty()
+    locked_h: bpy.props.IntProperty()
+    info: bpy.props.StringProperty()
 
+    model_path: bpy.props.StringProperty(name="Model File", subtype="FILE_PATH")
+    pin_mode: bpy.props.EnumProperty(name="Pin Point", items=PIN_MODES, default="WORLD", update=on_pin)
+    art_res: bpy.props.EnumProperty(name="Art Resolution", items=ART_LEVELS, default="32", update=mark_stale,
+                                    description="Pixels that 1 real meter takes up. Use one value for the whole game")
+    custom_ppm: bpy.props.FloatProperty(name="Pixels per Meter", default=48, min=1, update=mark_stale)
+    tilt: bpy.props.FloatProperty(name="Camera Tilt (90 = straight down)", default=45, min=0, max=90, update=on_tilt)
+    padding: bpy.props.IntProperty(name="Frame Padding (pixels)", default=1, min=0, max=64, update=mark_stale,
+                                   description="Empty pixels kept around the model on every side")
+    sharp_edges: bpy.props.BoolProperty(name="Sharp Pixel Edges (no smoothing)", default=True)
+    capture_step: bpy.props.IntProperty(name="Capture Every Nth Frame", default=1, min=1, update=mark_stale,
+                                        description="2 = use every second frame (smaller sheets)")
+    loop: bpy.props.BoolProperty(name="Looping (skip duplicate last frame)", default=True, update=mark_stale)
+    sprite_name: bpy.props.StringProperty(name="Sprite Name", default="sprite")
+    output_dir: bpy.props.StringProperty(name="Save To Folder", subtype="DIR_PATH", default="//sprites/")
+    save_frames: bpy.props.BoolProperty(name="Also Save Individual Frames", default=True)
+    lock_frame: bpy.props.BoolProperty(name="Lock Frame Size", default=False, update=mark_stale,
+                                       description="Never shrink below the largest frame used so far, "
+                                                   "so animations and models can share one canvas")
+
+# ---------------------------------------------------------------- operators
 class SPRITE_OT_setup(bpy.types.Operator):
     bl_idname, bl_label = "sprite.setup", "1. Set Up Studio"
     def execute(self, context):
@@ -199,12 +511,26 @@ class SPRITE_OT_setup(bpy.types.Operator):
 class SPRITE_OT_import(bpy.types.Operator):
     bl_idname, bl_label = "sprite.import_model", "2. Import Model"
     def execute(self, context):
-        path = bpy.path.abspath(context.scene.sprite.model_path)
+        sc = context.scene
+        path = bpy.path.abspath(sc.sprite.model_path)
         if not os.path.isfile(path):
-            self.report({"ERROR"}, "Choose a .blend file first")
+            self.report({"ERROR"}, "Choose a .blend model file first")
             return {"CANCELLED"}
         try:
-            import_model(context.scene, path)
+            studio_ready(sc)
+            import_model(sc, path)
+            run_analysis(sc)
+        except RuntimeError as e:
+            self.report({"ERROR"}, str(e))
+            return {"CANCELLED"} if not sc.sprite.turntable else {"FINISHED"}
+        return {"FINISHED"}
+
+class SPRITE_OT_analyze(bpy.types.Operator):
+    bl_idname, bl_label = "sprite.analyze", "Analyze Model"
+    bl_description = "Measure the model and work out the smallest frame that fits every direction and frame"
+    def execute(self, context):
+        try:
+            run_analysis(context.scene)
         except RuntimeError as e:
             self.report({"ERROR"}, str(e))
             return {"CANCELLED"}
@@ -213,40 +539,97 @@ class SPRITE_OT_import(bpy.types.Operator):
 class SPRITE_OT_render(bpy.types.Operator):
     bl_idname, bl_label = "sprite.render", "3. Render 8 Directions"
     def execute(self, context):
-        if not bpy.data.filepath and context.scene.sprite.output_dir.startswith("//"):
-            self.report({"ERROR"}, "Save this studio .blend first, or pick an output folder")
+        p = context.scene.sprite
+        if not bpy.data.filepath and p.output_dir.startswith("//"):
+            self.report({"ERROR"}, "Save this studio .blend first, or choose a full output folder path")
             return {"CANCELLED"}
         try:
-            warn, info = render_sprites(context.scene)
+            folder = render_sprites(context)
         except RuntimeError as e:
             self.report({"ERROR"}, str(e))
             return {"CANCELLED"}
-        if warn:
-            self.report({"WARNING"}, "Model may be cut off: lower Pixels per meter or raise Frame size")
-        else:
-            self.report({"INFO"}, f"Done: {info}")
+        self.report({"INFO"}, f"Done. Saved to {folder}")
+        return {"FINISHED"}
+
+class SPRITE_OT_select(bpy.types.Operator):
+    bl_idname, bl_label = "sprite.select_anims", "Select"
+    select: bpy.props.BoolProperty()
+    def execute(self, context):
+        for it in context.scene.sprite.animations:
+            it.enabled = self.select
+        return {"FINISHED"}
+
+class SPRITE_OT_unlock(bpy.types.Operator):
+    bl_idname, bl_label = "sprite.reset_lock", "Reset Locked Size"
+    def execute(self, context):
+        context.scene.sprite.locked_w = context.scene.sprite.locked_h = 0
+        mark_stale(context.scene.sprite, context)
         return {"FINISHED"}
 
 class SPRITE_PT_panel(bpy.types.Panel):
     bl_label, bl_idname = "Sprite Studio", "SPRITE_PT_panel"
     bl_space_type, bl_region_type, bl_category = "VIEW_3D", "UI", "Sprites"
     def draw(self, context):
-        p, col = context.scene.sprite, self.layout.column()
-        col.operator("sprite.setup")
-        col.prop(p, "model_path")
-        col.operator("sprite.import_model")
-        for key in ("name", "anim_name", "output_dir", "frame_size", "pixels_per_meter",
-                    "elevation", "foot_height", "animated"):
-            col.prop(p, key)
-        if p.animated:
-            col.prop(context.scene, "frame_start")
-            col.prop(context.scene, "frame_end")
-            col.prop(p, "frame_step")
-        col.operator("sprite.render")
+        L, p = self.layout, context.scene.sprite
+        b = L.box()
+        b.label(text="Studio")
+        b.operator("sprite.setup")
+        b = L.box()
+        b.label(text="Model")
+        b.prop(p, "model_path", text="")
+        b.operator("sprite.import_model")
+        b.prop(p, "pin_mode")
+        b = L.box()
+        b.label(text="Art Style (same for the whole game)")
+        b.prop(p, "art_res")
+        if p.art_res == "CUSTOM":
+            b.prop(p, "custom_ppm")
+        b.prop(p, "tilt")
+        b.prop(p, "padding")
+        b.prop(p, "sharp_edges")
+        b = L.box()
+        b.label(text="Animations to Capture")
+        if len(p.animations):
+            r = b.row(align=True)
+            r.operator("sprite.select_anims", text="All").select = True
+            r.operator("sprite.select_anims", text="None").select = False
+        for it in p.animations:
+            b.prop(it, "enabled", text=it.name)
+            if it.enabled and it.action:
+                r = b.row(align=True)
+                r.prop(it, "frame_start", text="From")
+                r.prop(it, "frame_end", text="To")
+        b.prop(p, "capture_step")
+        b.prop(p, "loop")
+        b = L.box()
+        b.label(text="Output")
+        b.prop(p, "sprite_name")
+        b.prop(p, "output_dir")
+        b.prop(p, "save_frames")
+        b.prop(p, "lock_frame")
+        if p.lock_frame and p.locked_w:
+            b.operator("sprite.reset_lock", text=f"Reset Locked Size ({p.locked_w} x {p.locked_h})")
+        b = L.box()
+        b.label(text="Result Preview")
+        for line in (p.info or "Nothing analyzed yet").split("\n"):
+            b.label(text=line, icon="ERROR" if line.startswith("!") else "NONE")
+        b.operator("sprite.analyze")
+        L.operator("sprite.render")
 
-CLASSES = (SpriteProps, SPRITE_OT_setup, SPRITE_OT_import, SPRITE_OT_render, SPRITE_PT_panel)
+CLASSES = (SpriteAnim, SpriteProps, SPRITE_OT_setup, SPRITE_OT_import, SPRITE_OT_analyze,
+           SPRITE_OT_render, SPRITE_OT_select, SPRITE_OT_unlock, SPRITE_PT_panel)
+
+def unregister():
+    for c in reversed(CLASSES):
+        try:
+            bpy.utils.unregister_class(c)
+        except (RuntimeError, ValueError):
+            pass
+    if hasattr(bpy.types.Scene, "sprite"):
+        del bpy.types.Scene.sprite
 
 def register():
+    unregister()
     for c in CLASSES:
         bpy.utils.register_class(c)
     bpy.types.Scene.sprite = bpy.props.PointerProperty(type=SpriteProps)
