@@ -1,5 +1,9 @@
 # Sprite Studio 2.2 + Terrain Studio 1.1 + Icon Studio 1.0: how to use them
 
+Versions in this package (December 2026): Sprite Studio 2.2, Terrain Studio 1.1, Icon Studio 1.0,
+Godot scripts: terrain_studio_builder.gd, terrain_building.gd, terrain_ground.gd, ui_icon.gd,
+run_terrain_import.gd.
+
 Your game world is made of separate pieces, each placed freely in Godot:
 
 | Piece | Make it with | In Godot it becomes |
@@ -26,7 +30,10 @@ Nothing is locked to a grid. Characters move freely and bump into collision shap
    "Terrain Studio" and never touches Sprite Studio's scene.
 
 ### Set the art style once
-1. In the **Art Style** box, set Art Resolution, Camera Tilt, Floor Shape = Square, and the light.
+1. In the **Art Style** box, set Art Resolution, Camera Tilt, Floor Shape and the light.
+   For a MOBA look use **Floor Shape: True Camera View** and **Camera Tilt: 60**
+   (Sprite Studio's defaults). Square stretches everything taller by 1 / sin(tilt).
+   In True view, multiply north-south movement by `ground_scale_y` (in the character's JSON).
 2. Click **Save**. This writes `art_style.json`.
 3. In Sprite Studio's tab, point to the same file and click **Load**.
 
