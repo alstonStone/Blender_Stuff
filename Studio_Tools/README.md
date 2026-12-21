@@ -1,8 +1,10 @@
-# Sprite Studio 2.3 + Terrain Studio 1.1 + Icon Studio 1.0: how to use them
+# Sprite Studio 2.4 + Terrain Studio 1.1 + Icon Studio 1.0: how to use them
 
-Versions in this package (December 2026): Sprite Studio 2.3, Terrain Studio 1.1, Icon Studio 1.0,
+Versions in this package (December 2026): Sprite Studio 2.4, Terrain Studio 1.1, Icon Studio 1.0,
 Godot scripts: terrain_studio_builder.gd, terrain_building.gd, terrain_ground.gd, ui_icon.gd,
 run_terrain_import.gd.
+Sprite GIF Maker (gif_maker/sprite_gif_maker.py): GIF + MP4 previews of sprite sheets, 8 to 64 directions,
+with Compass layouts (a compact circle that can spin a big copy in the middle, or a square ring).
 
 Your game world is made of separate pieces, each placed freely in Godot:
 
@@ -73,18 +75,21 @@ counting toward E; `direction_angles_degrees` in the JSON lists every angle.
 32 suits cars, 64 big ships and vehicles (each doubling halves the "jump" at the ends of a long
 object, but doubles the sheet size and render time; 64 is the practical maximum).
 
-Sheets taller than 16384 px are wrapped into side-by-side blocks. The JSON's `rows_per_block`
-tells you how many directions each block holds (it equals the direction count when not wrapped).
-Pick the frame in Godot like this:
+Sheets are always in reading order (left to right, then top to bottom), which is how Godot
+numbers a Sprite2D's frames:
+
+    frame = direction * frames + animation_frame          (a still image: frame = direction)
+
+Set the sprite's **Hframes** and **Vframes** to `hframes` and `vframes` from the JSON. Very tall
+sheets put several directions on each row (`directions_per_row`) to stay under 16384 px, but the
+frame numbers are the same either way.
 ```gdscript
-# From the character's JSON: directions, rows_per_block, frames (per animation), ground_scale_y
-func show_heading(sprite: Sprite2D, velocity: Vector2, frame: int) -> void:
+# From the character's JSON: directions, frames (per animation), ground_scale_y
+func show_heading(sprite: Sprite2D, velocity: Vector2, anim_frame: int) -> void:
 	# Undo the camera's foreshortening first, so the heading is the real direction on the ground.
-	var heading := fposmod(atan2(velocity.x, velocity.y / ground_scale_y), TAU)  # 0 = S, PI/2 = E
-	var d := int(round(heading / (TAU / directions))) % directions
-	@warning_ignore("integer_division")
-	sprite.frame_coords = Vector2i((d / rows_per_block) * frames + frame, d % rows_per_block)
-# Set sprite.hframes = the sheet's "columns" and sprite.vframes = "rows" from the JSON.
+	var heading := atan2(velocity.x, velocity.y / ground_scale_y)    # 0 = S, PI/2 = E
+	var d := posmod(roundi(heading / (TAU / directions)), directions)
+	sprite.frame = d * frames + anim_frame
 ```
 
 ### UI icons (Icon Studio)

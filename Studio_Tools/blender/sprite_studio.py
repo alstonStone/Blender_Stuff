@@ -1,10 +1,15 @@
 """
-SPRITE STUDIO 2.3 - render a Blender model from 8, 16, 32 or 64 directions for a 2D game.
+SPRITE STUDIO 2.4 - render a Blender model from 8, 16, 32 or 64 directions for a 2D game.
+
+NEW IN 2.4
+  * Sheets are always in reading order (left to right, then top to bottom), so in Godot:
+        Sprite2D.frame = direction * frames + animation_frame
+    For a still image that is simply frame = direction. Set Hframes / Vframes from the
+    JSON's "hframes" / "vframes". Tall sheets put several directions on each row
+    ("directions_per_row") instead of wrapping into blocks, so the numbering never changes.
 
 NEW IN 2.3
   * Directions: 32 and 64 for long objects (cars, ships) that must turn smoothly.
-  * Tall sheets wrap into side-by-side blocks so they stay under 16384 px
-    (see rows_per_block in the JSON).
 
 NEW IN 2.2
   * Directions: 8 or 16. 16 rows = smoother turning (every 22.5 degrees).
@@ -56,7 +61,7 @@ DIRECTION_COUNTS = [
     ("16", "16 directions", "Every 22.5 degrees: smoother turning, sheets twice as tall"),
     ("32", "32 directions", "Every 11.25 degrees: for cars and other long objects. 4x the renders of 8"),
     ("64", "64 directions", "Every 5.6 degrees: very smooth turning for big ships and vehicles. "
-                            "8x the renders of 8; big sheets are wrapped into blocks"),
+                            "8x the renders of 8; big sheets put several directions on each row"),
 ]
 MAX_SHEET = 16384
 
@@ -69,13 +74,16 @@ def dir_list(p):
     return [f"{i * 360.0 / n:06.2f}" for i in range(n)]      # e.g. "011.25" (degrees from S)
 
 def sheet_layout(nd, w, h, nframes):
-    """Directions are rows. If that's taller than MAX_SHEET, the rows are split into side-by-side
-    blocks (each block = all frames for rows_per_block directions)."""
-    blocks = 1
-    while (nd // blocks) * h > MAX_SHEET and blocks < nd:
-        blocks *= 2
-    rpb = nd // blocks
-    return blocks, rpb, blocks * nframes * w, rpb * h
+    """Cells in reading order: left to right, then top to bottom. Cell number
+    = direction * nframes + frame, which is exactly Godot's Sprite2D.frame.
+    Normally one direction per row; if that's taller than MAX_SHEET, each row holds
+    `per_row` directions (their frames side by side) so the sheet stays under the limit.
+    Returns (directions per row, rows, sheet width, sheet height)."""
+    per_row = 1
+    while -(-nd // per_row) * h > MAX_SHEET and per_row < nd:
+        per_row *= 2
+    rows = -(-nd // per_row)
+    return per_row, rows, per_row * nframes * w, rows * h
 STYLE_KEYS = ("pixels_per_meter", "camera_tilt_degrees", "floor_shape", "sun_strength",
               "sun_elevation_degrees", "sun_direction_degrees", "ambient_strength")
 FLOOR_SHAPES = [
@@ -513,12 +521,13 @@ def analyze(scene):
     if math.hypot((lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2) > 0.25 * max(size[0], size[1]) + 0.05:
         notes.append("Note: pin is off-center from the model's footprint")
     for it, frames in jobs:
-        blocks, rpb, sw, sh = sheet_layout(len(dirs), w, h, len(frames))
+        per_row, nrows, sw, sh = sheet_layout(len(dirs), w, h, len(frames))
         if sw > MAX_SHEET or sh > MAX_SHEET:
             notes.append(f"! Sheet '{it.name}' would be {sw} x {sh} px (max {MAX_SHEET}). Raise 'Capture "
                          f"Every Nth Frame', use fewer directions or a lower Art Resolution")
-        elif blocks > 1:
-            notes.append(f"Note: '{it.name}' sheet wrapped into {blocks} blocks of {rpb} directions")
+        elif per_row > 1:
+            notes.append(f"Note: '{it.name}' has {per_row} directions per row ({nrows} rows) to stay "
+                         f"under {MAX_SHEET} px. Frame numbers still = direction x frames + frame")
     lines = [f"Model: {size[0]:.2f} x {size[1]:.2f} x {size[2]:.2f} m (W x D x H)",
              f"In pixels: {size[0]*ppm:.0f} x {size[1]*ppm:.0f} x {size[2]*ppm:.0f} px",
              f"Frame: {w} x {h} px, pin at ({w//2}, {h//2})",
@@ -590,7 +599,7 @@ def render_sprites(context):
     gscale = vscale(p) * math.sin(math.radians(p.tilt))     # ground pixels north-south per pixel east-west
     feet = foot_radius(objs)
     data.update({"sprite": name, "pixels_per_meter": ppm, "camera_tilt_degrees": p.tilt,
-                 "floor_shape": p.floor_shape, "art_style": style_dict(p), "tool": "Sprite Studio 2.3",
+                 "floor_shape": p.floor_shape, "art_style": style_dict(p), "tool": "Sprite Studio 2.4",
                  "directions_row_order": dirs, "directions": nd, "pin_pixel_is_frame_center": True,
                  "direction_angles_degrees": [round(i * 360.0 / nd, 4) for i in range(nd)],
                  "ground_scale_y": round(gscale, 4),
@@ -604,11 +613,11 @@ def render_sprites(context):
             folder = os.path.join(tmp or base, aname)
             os.makedirs(folder, exist_ok=True)
             nf = len(frames)
-            blocks, rpb, sheet_w, sheet_h = sheet_layout(nd, w, h, nf)
+            per_row, nrows, sheet_w, sheet_h = sheet_layout(nd, w, h, nf)
             sheet = np.zeros((sheet_h, sheet_w, 4), dtype=np.float32)
             for row, dname in enumerate(dirs):
                 turntable.rotation_euler.z = math.radians(360.0 / nd * row)
-                block, brow = divmod(row, rpb)
+                srow, slot = divmod(row, per_row)          # reading order: fill each row left to right
                 for i, f in enumerate(frames):
                     scene.frame_set(f)
                     file = os.path.join(folder, f"{name}_{aname}_{dname}_{i:03d}.png")
@@ -618,8 +627,8 @@ def render_sprites(context):
                     buf = np.empty(w * h * 4, dtype=np.float32)
                     img.pixels.foreach_get(buf)
                     bpy.data.images.remove(img)
-                    y = (rpb - 1 - brow) * h       # Blender images start at the bottom
-                    x = (block * nf + i) * w
+                    y = (nrows - 1 - srow) * h     # Blender images start at the bottom
+                    x = (slot * nf + i) * w
                     sheet[y:y + h, x:x + w] = buf.reshape(h, w, 4)
                     done += 1
                     wm.progress_update(done)
@@ -632,8 +641,10 @@ def render_sprites(context):
             img.save()
             bpy.data.images.remove(img)
             data["animations"][aname] = {
-                "sheet": sheet_name, "frames": nf, "rows": rpb, "columns": blocks * nf,
-                "direction_blocks": blocks, "rows_per_block": rpb,
+                "sheet": sheet_name, "frames": nf,
+                "hframes": per_row * nf, "vframes": nrows,
+                "columns": per_row * nf, "rows": nrows, "directions_per_row": per_row,
+                "frame_index": "direction * frames + frame",
                 "frame_width": w, "frame_height": h, "fps": round(fps, 3), "loop": p.loop}
         data["frame_width"], data["frame_height"] = w, h
         with open(json_path, "w") as fh:

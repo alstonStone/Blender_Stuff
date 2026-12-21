@@ -2,6 +2,9 @@
 """
 SPRITE GIF MAKER
 Turns sprite sheets (or folders of frames) into an Instagram-ready square GIF + MP4.
+Works with 8, 16, 32 and 64-direction sheets from Sprite Studio (also wrapped 64-direction sheets).
+Compass layouts place every direction at its real compass position: "Compass circle" packs them
+into the tightest ring that keeps sprites apart, and can spin a copy in the middle to show the rotation.
 
 RUN (Windows and Linux)
     pip install pillow imageio-ffmpeg        (Linux may also need:  sudo apt install python3-tk)
@@ -29,7 +32,10 @@ from PIL import Image
 APP_NAME = "Sprite GIF Maker"
 IMG_EXT = {".png", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".jpg", ".jpeg"}
 DIRS = ["S", "SE", "E", "NE", "N", "NW", "W", "SW"]
-DIR_RE = re.compile(r"_(SE|SW|NE|NW|S|E|N|W)_(\d+)$", re.I)
+DIRS16 = ["S", "SSE", "SE", "ESE", "E", "ENE", "NE", "NNE",
+          "N", "NNW", "NW", "WNW", "W", "WSW", "SW", "SSW"]
+# Sprite Studio frame files end in _<direction>_<frame>: compass names, or degrees like "011.25"
+DIR_RE = re.compile(r"_(SSE|ESE|ENE|NNE|NNW|WNW|WSW|SSW|SE|SW|NE|NW|S|E|N|W|\d{3}\.\d{2})_(\d+)$", re.I)
 DEFAULT_BG = (38, 42, 54)
 
 
@@ -46,6 +52,26 @@ def safe_name(text):
 
 def even(n):
     return max(2, int(n) // 2 * 2)
+
+
+def direction_angle(name):
+    """Degrees from S toward E for a direction name ("S", "ENE", "011.25"), or None."""
+    n = str(name).strip().upper().rstrip("°")
+    if n in DIRS16:
+        return DIRS16.index(n) * 22.5
+    try:
+        return float(n) % 360.0
+    except ValueError:
+        return None
+
+
+def pretty_direction(name):
+    """Label text: compass names stay, degree names become e.g. 11.25°."""
+    n = str(name)
+    try:
+        return f"{float(n):g}°"
+    except ValueError:
+        return n
 
 
 def load_rgba(path):
@@ -80,7 +106,7 @@ def guess_grid(img):
                 found = n
         return found
 
-    return best(xs, 64), best(ys, 16)
+    return best(xs, 64), best(ys, 64)
 
 
 class Source:
@@ -92,6 +118,11 @@ class Source:
         self.cols = self.rows = 1
         self.fps = 12.0
         self.row_names = []
+        self.angles = None         # degrees from S toward E for each direction (None = unknown)
+        self.per_row = 1           # Sprite Studio 2.4+: directions side by side on each row (reading order)
+        self.blocks = 1            # Sprite Studio 2.3: directions split into side-by-side blocks
+        self.rows_per_block = 1
+        self.meta_grid = None      # (cols, rows) read from the data file
         self.seqs = []             # frame folders: [(label, [frames])]
         self.note = ""
         self.picked = None         # set of row numbers ticked for combined output (None = all)
@@ -104,16 +135,49 @@ class Source:
         if self.kind == "frames":
             return [label for label, _ in self.seqs]
         names = list(self.row_names)
-        return [names[r] if r < len(names) else f"Row {r + 1}" for r in range(self.rows)]
+        return [pretty_direction(names[r]) if r < len(names) else f"Row {r + 1}" for r in range(self.rows)]
+
+    def layout(self):
+        """(blocks, rows per block). Wrapped layouts only apply while the grid matches the data file."""
+        if self.meta_grid == (self.cols, self.rows) and self.blocks > 1:
+            return self.blocks, self.rows_per_block
+        return 1, self.rows
+
+    def cell_origin(self, index):
+        """Top-left of the first frame of direction `index`, and the frame size."""
+        w, h = self.image.size
+        if self.meta_grid == (self.cols, self.rows) and self.per_row > 1:
+            nrows = -(-self.rows // self.per_row)
+            fw, fh = w // max(1, self.cols * self.per_row), h // max(1, nrows)
+            r, slot = divmod(index, self.per_row)                   # reading order
+            return slot * self.cols * fw, r * fh, fw, fh
+        blocks, rpb = self.layout()
+        fw, fh = w // max(1, self.cols * blocks), h // max(1, rpb)
+        block, r = divmod(index, rpb)
+        return block * self.cols * fw, r * fh, fw, fh
+
+    def direction_angles(self):
+        """Degrees for every row: from the data file, from the names, or evenly spread."""
+        n = len(self.labels())
+        if self.angles and len(self.angles) == n:
+            return list(self.angles)
+        if self.kind == "frames":
+            named = [direction_angle(label) for label in self.labels()]
+        else:
+            named = [direction_angle(self.row_names[r]) if r < len(self.row_names) else None for r in range(n)]
+        if n and all(a is not None for a in named):
+            return named
+        return [i * 360.0 / max(1, n) for i in range(n)]
 
     def frames(self, index):
         if self.kind == "frames":
             return self.seqs[index][1] if index < len(self.seqs) else []
-        w, h = self.image.size
-        fw, fh = w // max(1, self.cols), h // max(1, self.rows)
-        if fw < 1 or fh < 1 or index >= self.rows:
+        if index >= self.rows:
             return []
-        out = [self.image.crop((c * fw, index * fh, (c + 1) * fw, (index + 1) * fh))
+        x0, y0, fw, fh = self.cell_origin(index)
+        if fw < 1 or fh < 1:
+            return []
+        out = [self.image.crop((x0 + c * fw, y0, x0 + (c + 1) * fw, y0 + fh))
                for c in range(self.cols)]
         while len(out) > 1 and out[-1].getchannel("A").getbbox() is None:
             out.pop()                                  # drop empty cells at the end of a row
@@ -134,9 +198,18 @@ def load_sheet(path):
     if meta:
         for info in meta.get("animations", {}).values():
             if info.get("sheet") == path.name:
-                src.cols, src.rows = int(info["frames"]), int(info.get("rows", 1))
+                rpb = int(info.get("rows_per_block", info.get("rows", 1)))
+                blocks = int(info.get("direction_blocks", 1))
+                per_row = int(info.get("directions_per_row", 1))
+                src.cols = int(info["frames"])
+                src.rows = int(meta.get("directions", rpb * blocks if blocks > 1 else rpb * per_row))
+                src.blocks, src.rows_per_block, src.per_row = blocks, rpb, per_row
+                src.meta_grid = (src.cols, src.rows)
                 src.fps = float(info.get("fps", 12))
                 src.row_names = meta.get("directions_row_order", [])
+                angles = meta.get("direction_angles_degrees")
+                if isinstance(angles, list) and len(angles) == src.rows:
+                    src.angles = [float(a) for a in angles]
                 src.note = "Grid and speed were read from the Sprite Studio data file."
                 used = True
                 break
@@ -144,6 +217,10 @@ def load_sheet(path):
         src.cols, src.rows = guess_grid(src.image)
         if src.rows == 8:
             src.row_names = DIRS
+        elif src.rows == 16:
+            src.row_names = DIRS16
+        elif src.rows in (32, 64):
+            src.row_names = [f"{i * 360.0 / src.rows:06.2f}" for i in range(src.rows)]
         src.note = "No data file found, so the grid was guessed. Check Columns and Rows."
     return src
 
@@ -173,12 +250,14 @@ def load_frames_folder(folder):
     if all(DIR_RE.search(p.stem) for p in files):       # Sprite Studio frames: ..._SE_003.png
         for p in files:
             groups.setdefault(DIR_RE.search(p.stem).group(1).upper(), []).append(p)
-        order = [d for d in DIRS if d in groups]
+        order = sorted(groups, key=lambda d: direction_angle(d) or 0.0)
     else:
         groups["All frames"] = files
         order = ["All frames"]
     for key in order:
-        src.seqs.append((key, _same_size([load_rgba(p) for p in groups[key]])))
+        src.seqs.append((pretty_direction(key), _same_size([load_rgba(p) for p in groups[key]])))
+    if len(order) > 1:
+        src.angles = [direction_angle(k) or 0.0 for k in order]
     meta = read_meta(folder)
     if meta and folder.name in meta.get("animations", {}):
         src.fps = float(meta["animations"][folder.name].get("fps", 12))
@@ -207,7 +286,34 @@ def find_ffmpeg():
 
 
 # ---------------------------------------------------------------- combining directions
-COMPASS = {"NW": (0, 0), "N": (1, 0), "NE": (2, 0), "W": (0, 1), "E": (2, 1), "SW": (0, 2), "S": (1, 2), "SE": (2, 2)}
+def ring_size(total):
+    """Side of the square ring of cells used by the compass: odd, with at least `total` cells
+    around it (8 -> 3 x 3, 16 -> 5 x 5, 32 -> 9 x 9, 64 -> 17 x 17)."""
+    k = 3
+    while 4 * (k - 1) < total:
+        k += 2
+    return k
+
+
+def ring_cells(k):
+    """Cells around a k x k square, starting at bottom-middle (S) and going toward the right (E),
+    up the right side, across the top (N), down the left side (W) and back."""
+    m, last = (k - 1) // 2, k - 1
+    cells = [(x, last) for x in range(m, last)]                  # bottom, middle -> right corner
+    cells += [(last, y) for y in range(last, 0, -1)]              # right side, going up
+    cells += [(x, 0) for x in range(last, 0, -1)]                 # top, going left
+    cells += [(0, y) for y in range(0, last)]                     # left side, going down
+    cells += [(x, last) for x in range(0, m)]                     # bottom, left corner -> middle
+    return cells
+
+
+def compass_positions(angles, total):
+    """Grid cell for each direction angle (degrees from S toward E) on the compass ring."""
+    k = ring_size(total)
+    cells = ring_cells(k)
+    n = len(cells)
+    return k, [cells[int(round((a % 360.0) / 360.0 * n)) % n] for a in angles]
+
 
 
 def _fit_cell(frame, cw, ch):
@@ -228,11 +334,157 @@ def best_columns(count, cw, ch):
     return best_cols
 
 
-def combine(seqs, names, mode, layout, show_names):
+def _shrink_all(pairs, factor):
+    """Scale every frame down by factor (keeps memory small for 32/64-direction pictures)."""
+    out = []
+    for seq, name in pairs:
+        out.append(([f.resize((max(1, round(f.width * factor)), max(1, round(f.height * factor))),
+                              Image.LANCZOS) for f in seq], name))
+    return out
+
+
+def _content_box(seq, cw, ch):
+    """Box around the visible pixels of a direction's frames (all frames together), in cell pixels."""
+    box = None
+    for f in seq:
+        b = _fit_cell(f, cw, ch).getchannel("A").getbbox()
+        if b:
+            box = b if box is None else (min(box[0], b[0]), min(box[1], b[1]), max(box[2], b[2]), max(box[3], b[3]))
+    return box or (cw // 2, ch // 2, cw // 2 + 1, ch // 2 + 1)
+
+
+def circle_radius(rel, dirs, gap):
+    """Smallest ring radius at which no two sprites' visible boxes touch.
+    rel: boxes around each sprite's pin (x0, y0, x1, y1); dirs: unit vectors from the centre."""
+    if len(rel) < 2:
+        return 0.0
+
+    def clash(R):
+        rs = [(R * dx + r[0] - gap / 2, R * dy + r[1] - gap / 2, R * dx + r[2] + gap / 2, R * dy + r[3] + gap / 2)
+              for (dx, dy), r in zip(dirs, rel)]
+        for i in range(len(rs)):
+            a = rs[i]
+            for b in rs[i + 1:]:
+                if a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]:
+                    return True
+        return False
+
+    hi = max(max(r[2] - r[0], r[3] - r[1]) for r in rel) or 1.0
+    while clash(hi):
+        hi *= 1.6
+    lo = 0.0
+    for _ in range(28):                                   # shrink as far as possible while nothing touches
+        mid = (lo + hi) / 2
+        if clash(mid):
+            lo = mid
+        else:
+            hi = mid
+    return hi
+
+
+def _short_degrees(name, count):
+    """With many directions, whole degrees keep the names from crowding the ring."""
+    if count <= 16:
+        return name
+    try:
+        return f"{round(float(str(name).rstrip('°'))) % 360}°"
+    except ValueError:
+        return name
+
+
+def _dimmed(img, amount):
+    out = img.copy()
+    out.putalpha(img.getchannel("A").point(lambda v: int(v * amount)))
+    return out
+
+
+def _combine_circle(pairs, angles, cw, ch, show_names, spin, max_px):
+    """Directions on the tightest ring that keeps them apart. Optional: a bigger copy in the middle
+    steps through every direction while that direction is highlighted on the ring."""
+    n = len(pairs)
+    boxes = [_content_box(seq, cw, ch) for seq, _ in pairs]
+    dirs = [(math.sin(math.radians(a)), math.cos(math.radians(a))) for a in angles]   # S down, E right
+    size_ref = max(max(b[2] - b[0], b[3] - b[1]) for b in boxes)
+    gap = max(2.0, size_ref * 0.06)
+    rel = [(b[0] - cw / 2, b[1] - ch / 2, b[2] - cw / 2, b[3] - ch / 2) for b in boxes]
+    R = circle_radius(rel, dirs, gap)
+    if n == 1:
+        spin = False
+    label_px = 0.0
+    if show_names:
+        arc = 2 * math.pi * max(R, 1.0) / max(n, 1)
+        label_px = max(6.0, min(size_ref * 0.22, arc / 3.8))
+    half = 0.0
+    for (dx, dy), r in zip(dirs, rel):
+        half = max(half, abs(R * dx + r[0]), abs(R * dx + r[2]), abs(R * dy + r[1]), abs(R * dy + r[3]))
+    half += label_px * 2.2 + gap
+    size = max(2, int(math.ceil(2 * half)))
+    full = [[_fit_cell(f, cw, ch).crop(b) for f in seq] for (seq, _), b in zip(pairs, boxes)]   # full detail
+    full_rel = list(rel)
+    factor = 1.0
+    if max_px and size > max_px:                       # far bigger than the video: shrink first
+        factor = max_px / size
+        pairs = _shrink_all(pairs, factor)
+        cw = max(f.width for s, _ in pairs for f in s)
+        ch = max(f.height for s, _ in pairs for f in s)
+        boxes = [_content_box(seq, cw, ch) for seq, _ in pairs]
+        rel = [(b[0] - cw / 2, b[1] - ch / 2, b[2] - cw / 2, b[3] - ch / 2) for b in boxes]
+        R, label_px, size = R * factor, label_px * factor, max(2, int(math.ceil(size * factor)))
+    c = size / 2.0
+
+    # the spinning copy in the middle, made from the full-detail frames so it stays sharp
+    zoom = 0.0
+    if spin:
+        reach = max(max(abs(v) for v in r) for r in rel)
+        inner = R - reach - gap * factor
+        widest = max(max(f.width, f.height) for fr in full for f in fr)
+        zoom = (2 * inner * 0.9) / max(widest, 1) if inner > 0 else 0.0
+        if zoom >= 1:
+            zoom = float(int(zoom))                    # whole-number zoom keeps pixels square
+        if zoom * widest < 8:
+            spin = False
+
+    length = max(len(seq) for seq, _ in pairs)
+    count = (n * length // math.gcd(n, length)) if spin else length
+    count = min(count, 720)
+    cells = [[b and _fit_cell(f, cw, ch).crop(b) for f in seq] for (seq, _), b in zip(pairs, boxes)]
+    dim = [[_dimmed(f, 0.38) for f in fr] for fr in cells] if spin else None
+    frames, labels = [], []
+    for i in range(count):
+        canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        cur = i % n if spin else -1
+        for k, ((dx, dy), r) in enumerate(zip(dirs, rel)):
+            f = (cells if (not spin or k == cur) else dim)[k][i % len(cells[k])]
+            canvas.alpha_composite(f, (int(round(c + R * dx + r[0])), int(round(c + R * dy + r[1]))))
+        if spin:
+            f = full[cur][i % len(full[cur])]
+            size_z = (max(1, int(round(f.width * zoom))), max(1, int(round(f.height * zoom))))
+            big = f.resize(size_z, Image.NEAREST if zoom >= 1 else Image.LANCZOS)
+            r = full_rel[cur]
+            canvas.alpha_composite(big, (int(round(c + r[0] * zoom)), int(round(c + r[1] * zoom))))
+        frames.append(canvas)
+        if show_names:
+            tags = []
+            for (dx, dy), r, (_, name) in zip(dirs, rel, pairs):
+                out = max(cx * dx + cy * dy for cx in (r[0], r[2]) for cy in (r[1], r[3]))
+                d = R + out + label_px * 0.9
+                tags.append((_short_degrees(name, n), (c + d * dx) / size, (c + d * dy) / size,
+                             label_px / (0.16 * size), "mm"))
+            labels.append(tags)
+        else:
+            labels.append(None)
+    return frames, labels
+
+
+def combine(seqs, names, mode, layout, show_names, angles=None, total=None, max_px=None, spin=False):
     """Merges several direction animations into one.
     mode "grid": all at once in one picture.  mode "sequence": one after another.
-    Returns (frames, labels) where labels[i] is a list of (text, x, y) fractions or None."""
-    pairs = [(s, n) for s, n in zip(seqs, names) if s]
+    angles/total: each direction's angle and how many directions the sprite has (compass layout).
+    Returns (frames, labels) where labels[i] is a list of (text, x, y, cell height) fractions or None."""
+    angles = angles if angles is not None else [None] * len(seqs)
+    keep = [i for i, s in enumerate(seqs) if s]
+    pairs = [(seqs[i], names[i]) for i in keep]
+    angles = [angles[i] for i in keep]
     if not pairs:
         return [], []
     cw = max(f.width for s, _ in pairs for f in s)
@@ -242,23 +494,30 @@ def combine(seqs, names, mode, layout, show_names):
         for seq, name in pairs:
             for f in seq:
                 frames.append(_fit_cell(f, cw, ch))
-                labels.append([(name, 0.5, 1.0)] if show_names else None)
+                labels.append([(name, 0.5, 1.0, 1.0)] if show_names else None)
         return frames, labels
     count = len(pairs)
-    if layout == "compass" and all(n.upper() in COMPASS for _, n in pairs):
-        cols = rows = 3
-        pos = [COMPASS[n.upper()] for _, n in pairs]
+    if layout == "circle" and all(a is not None for a in angles):
+        return _combine_circle(pairs, angles, cw, ch, show_names, spin, max_px)
+    if layout == "compass" and all(a is not None for a in angles):
+        cols, pos = compass_positions(angles, max(total or count, count))
+        rows = cols
     else:
         cols = best_columns(count, cw, ch)
         rows = math.ceil(count / cols)
         pos = [(i % cols, i // cols) for i in range(count)]
+    if max_px and max(cols * cw, rows * ch) > max_px:          # far bigger than the video: shrink first
+        factor = max_px / max(cols * cw, rows * ch)
+        pairs = _shrink_all(pairs, factor)
+        cw = max(f.width for s, _ in pairs for f in s)
+        ch = max(f.height for s, _ in pairs for f in s)
     width, height = cols * cw, rows * ch
     for i in range(max(len(s) for s, _ in pairs)):          # shorter rows simply loop
         canvas, tags = Image.new("RGBA", (width, height), (0, 0, 0, 0)), []
         for (seq, name), (cx, cy) in zip(pairs, pos):
             canvas.alpha_composite(_fit_cell(seq[i % len(seq)], cw, ch), (cx * cw, cy * ch))
             if show_names:
-                tags.append((name, (cx + 0.5) * cw / width, (cy + 1) * ch / height))
+                tags.append((name, (cx + 0.5) * cw / width, (cy + 1) * ch / height, ch / height))
         frames.append(canvas)
         labels.append(tags or None)
     return frames, labels
@@ -269,8 +528,12 @@ def build_output(src, row_index, cfg):
     if cfg["mode"] == "single":
         return src.frames(row_index), None
     names, rows = src.labels(), src.picked_rows()
+    angles = src.direction_angles()
+    biggest = max(cfg.get("mp4_size", 1080), cfg.get("gif_size", 1080))
     return combine([src.frames(i) for i in rows], [names[i] for i in rows],
-                   cfg["mode"], cfg["layout"], cfg["show_names"])
+                   cfg["mode"], cfg["layout"], cfg["show_names"],
+                   angles=[angles[i] for i in rows], total=len(names), max_px=biggest,
+                   spin=cfg.get("spin", False))
 
 
 # ---------------------------------------------------------------- picture layout
@@ -287,16 +550,19 @@ def fit_layout(fw, fh, size, margin, crisp):
 def _draw_labels(canvas, labels, x, y, tw, th):
     from PIL import ImageDraw, ImageFont
     px = max(9, int(canvas.width * 0.04))
+    cell = min((lab[3] for lab in labels if len(lab) > 3), default=1.0)
+    px = max(9, min(px, int(th * cell * 0.16)))            # small cells (32/64 directions) get small text
     try:
         font = ImageFont.load_default(size=px)
     except TypeError:
         font = ImageFont.load_default()
     draw = ImageDraw.Draw(canvas)
-    for text, fx, fy in labels:
-        pos = (x + fx * tw, y + fy * th - px * 0.2)         # bottom middle of the cell: the empty area under the feet
+    for text, fx, fy, *rest in labels:
+        centred = len(rest) > 1 and rest[1] == "mm"
+        pos = (x + fx * tw, y + fy * th - (0 if centred else px * 0.2))   # cell bottom (grid) or ring label
         style = dict(fill=(255, 255, 255, 255), font=font, stroke_width=max(1, px // 8), stroke_fill=(0, 0, 0, 255))
         try:
-            draw.text(pos, text, anchor="md", **style)
+            draw.text(pos, text, anchor="mm" if centred else "md", **style)
         except (ValueError, TypeError):                    # very old Pillow: bitmap font cannot anchor
             draw.text((pos[0] - draw.textlength(text, font=font) / 2, pos[1] - px), text, **style)
 
@@ -449,7 +715,9 @@ MODES = {
     "Chosen directions together in one picture": "grid",
     "Chosen directions one after another": "sequence",
 }
-LAYOUTS = {"Compact grid": "compact", "Compass (3 x 3, for N / E / S / W names)": "compass"}
+LAYOUTS = {"Compass circle (compact ring)": "circle",
+           "Compass square (ring of cells)": "compass",
+           "Compact grid": "compact"}
 
 
 def run_app():
@@ -532,10 +800,14 @@ def run_app():
             self.v_mode = tk.StringVar(value=list(MODES)[0])
             self.v_layout = tk.StringVar(value=list(LAYOUTS)[0])
             self.v_names = tk.BooleanVar(value=True)
+            self.v_spin = tk.BooleanVar(value=True)
             self._row(box, 0, "Make", ttk.Combobox(box, textvariable=self.v_mode, state="readonly", width=38, values=list(MODES)))
             self.layout_cb = self._row(box, 1, "Grid layout", ttk.Combobox(box, textvariable=self.v_layout, state="readonly", width=38, values=list(LAYOUTS)))
-            ttk.Checkbutton(box, text="Write the direction names on the picture", variable=self.v_names)\
-                .grid(row=2, column=0, columnspan=2, sticky="w", padx=8, pady=3)
+            r = ttk.Frame(box)
+            r.grid(row=2, column=0, columnspan=2, sticky="w", padx=8, pady=3)
+            ttk.Checkbutton(r, text="Write the direction names", variable=self.v_names).pack(side="left")
+            self.spin_cb = ttk.Checkbutton(r, text="Spin a big copy in the middle (circle)", variable=self.v_spin)
+            self.spin_cb.pack(side="left", padx=(14, 0))
             r = ttk.Frame(box)
             r.grid(row=3, column=0, columnspan=2, sticky="w", padx=8, pady=(6, 0))
             ttk.Label(r, text="Directions to include:").pack(side="left")
@@ -602,7 +874,7 @@ def run_app():
 
             for var in (self.v_cols, self.v_rows, self.v_fps, self.v_msize, self.v_gsize, self.v_zoom, self.v_margin,
                         self.v_mfps, self.v_min, self.v_transp, self.v_gif, self.v_mp4, self.v_mode, self.v_layout,
-                        self.v_names):
+                        self.v_names, self.v_spin):
                 var.trace_add("write", self._changed)
 
         def _row(self, parent, r, label, widget):
@@ -691,11 +963,16 @@ def run_app():
                 s.picked = None
             ticked = set(s.picked_rows())
             self.pick_vars = []
-            for i, label in enumerate(s.labels()):
+            labels = s.labels()
+            per_row = 4 if len(labels) <= 16 else 8            # 32/64 directions: 8 per row keeps it short
+            if len(labels) > 16:                               # and whole degrees keep the panel narrow
+                angles = s.direction_angles()
+                labels = [f"{round(a) % 360}°" if a is not None else lab for a, lab in zip(angles, labels)]
+            for i, label in enumerate(labels):
                 var = tk.BooleanVar(value=i in ticked)
                 var.trace_add("write", lambda *_a, i=i, v=var: self._pick(i, v))
                 ttk.Checkbutton(self.pick_frame, text=label, variable=var)\
-                    .grid(row=i // 4, column=i % 4, sticky="w", padx=(0, 14), pady=1)
+                    .grid(row=i // per_row, column=i % per_row, sticky="w", padx=(0, 8), pady=0)
                 self.pick_vars.append(var)
 
         def _pick(self, i, var):
@@ -742,6 +1019,7 @@ def run_app():
                 "mode": MODES.get(self.v_mode.get(), "single"),
                 "layout": LAYOUTS.get(self.v_layout.get(), "compact"),
                 "show_names": self.v_names.get(),
+                "spin": self.v_spin.get() and LAYOUTS.get(self.v_layout.get()) == "circle",
             }
 
         def pick_color(self):
@@ -765,7 +1043,9 @@ def run_app():
                 self.listbox.delete(k)
                 self.listbox.insert(k, s.summary())
                 self.listbox.selection_set(k)
-            self.layout_cb.config(state="readonly" if MODES.get(self.v_mode.get()) == "grid" else "disabled")
+            grid = MODES.get(self.v_mode.get()) == "grid"
+            self.layout_cb.config(state="readonly" if grid else "disabled")
+            self.spin_cb.config(state="normal" if grid and LAYOUTS.get(self.v_layout.get()) == "circle" else "disabled")
             if self.refresh_id:
                 self.after_cancel(self.refresh_id)
             self.refresh_id = self.after(200, self.refresh)
