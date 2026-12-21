@@ -1,6 +1,6 @@
-# Sprite Studio 2.2 + Terrain Studio 1.1 + Icon Studio 1.0: how to use them
+# Sprite Studio 2.3 + Terrain Studio 1.1 + Icon Studio 1.0: how to use them
 
-Versions in this package (December 2026): Sprite Studio 2.2, Terrain Studio 1.1, Icon Studio 1.0,
+Versions in this package (December 2026): Sprite Studio 2.3, Terrain Studio 1.1, Icon Studio 1.0,
 Godot scripts: terrain_studio_builder.gd, terrain_building.gd, terrain_ground.gd, ui_icon.gd,
 run_terrain_import.gd.
 
@@ -12,7 +12,7 @@ Your game world is made of separate pieces, each placed freely in Godot:
 | Ground details (dirt patches, puddles, cracks) | Terrain Studio: **Decal** | Flat sprites placed anywhere, under characters |
 | Objects (trees, rocks, stairs) | Terrain Studio: **Prop** | Scenes with a sprite and a collision outline at the base |
 | Buildings and rooms | Terrain Studio: **Building / Room** | Layered scenes; the roof hides when the player walks in |
-| Characters | **Sprite Studio** | `CharacterBody2D` + sprite sheet (8 or 16 directions) |
+| Characters and vehicles | **Sprite Studio** | `CharacterBody2D` + sprite sheet (8, 16, 32 or 64 directions) |
 | UI icons (items, portraits, buttons) | **Icon Studio** | `UIIcon` nodes (a TextureRect that can animate) |
 
 Nothing is locked to a grid. Characters move freely and bump into collision shapes.
@@ -67,15 +67,24 @@ Output: one PNG per ground, e.g. `Grass.png`.
 ### Decals
 Flat things with see-through edges: a dirt patch, a puddle. One per collection, usually 1 view.
 
-### Characters in 16 directions
-In Sprite Studio set **Directions: 16**. Sheets get 16 rows in this order:
-S, SSE, SE, ESE, E, ENE, NE, NNE, N, NNW, NW, WNW, W, WSW, SW, SSW (every 22.5°).
-In Godot, pick the row from the movement direction:
+### Characters and vehicles in 16, 32 or 64 directions
+In Sprite Studio set **Directions** to 8, 16, 32 or 64. Direction 0 is S (facing down the screen),
+counting toward E; `direction_angles_degrees` in the JSON lists every angle.
+32 suits cars, 64 big ships and vehicles (each doubling halves the "jump" at the ends of a long
+object, but doubles the sheet size and render time; 64 is the practical maximum).
+
+Sheets taller than 16384 px are wrapped into side-by-side blocks. The JSON's `rows_per_block`
+tells you how many directions each block holds (it equals the direction count when not wrapped).
+Pick the frame in Godot like this:
 ```gdscript
-# velocity: the character's movement. Row 0 = S (down the screen), counting toward E.
-var angle := fposmod(atan2(velocity.x, velocity.y), TAU)   # 0 = down, PI/2 = right
-var row := int(round(angle / (TAU / directions))) % directions   # directions = 8 or 16
-sprite.frame_coords.y = row
+# From the character's JSON: directions, rows_per_block, frames (per animation), ground_scale_y
+func show_heading(sprite: Sprite2D, velocity: Vector2, frame: int) -> void:
+	# Undo the camera's foreshortening first, so the heading is the real direction on the ground.
+	var heading := fposmod(atan2(velocity.x, velocity.y / ground_scale_y), TAU)  # 0 = S, PI/2 = E
+	var d := int(round(heading / (TAU / directions))) % directions
+	@warning_ignore("integer_division")
+	sprite.frame_coords = Vector2i((d / rows_per_block) * frames + frame, d % rows_per_block)
+# Set sprite.hframes = the sheet's "columns" and sprite.vframes = "rows" from the JSON.
 ```
 
 ### UI icons (Icon Studio)

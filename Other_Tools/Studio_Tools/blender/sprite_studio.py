@@ -1,5 +1,10 @@
 """
-SPRITE STUDIO 2.2 - render a Blender model from 8 or 16 directions for a 2D game.
+SPRITE STUDIO 2.3 - render a Blender model from 8, 16, 32 or 64 directions for a 2D game.
+
+NEW IN 2.3
+  * Directions: 32 and 64 for long objects (cars, ships) that must turn smoothly.
+  * Tall sheets wrap into side-by-side blocks so they stay under 16384 px
+    (see rows_per_block in the JSON).
 
 NEW IN 2.2
   * Directions: 8 or 16. 16 rows = smoother turning (every 22.5 degrees).
@@ -49,10 +54,28 @@ DIRS16 = ["S", "SSE", "SE", "ESE", "E", "ENE", "NE", "NNE",
 DIRECTION_COUNTS = [
     ("8", "8 directions", "Every 45 degrees: S, SE, E, NE, N, NW, W, SW"),
     ("16", "16 directions", "Every 22.5 degrees: smoother turning, sheets twice as tall"),
+    ("32", "32 directions", "Every 11.25 degrees: for cars and other long objects. 4x the renders of 8"),
+    ("64", "64 directions", "Every 5.6 degrees: very smooth turning for big ships and vehicles. "
+                            "8x the renders of 8; big sheets are wrapped into blocks"),
 ]
+MAX_SHEET = 16384
 
 def dir_list(p):
-    return DIRS16 if p.directions == "16" else DIRS
+    n = int(p.directions)
+    if n == 8:
+        return DIRS
+    if n == 16:
+        return DIRS16
+    return [f"{i * 360.0 / n:06.2f}" for i in range(n)]      # e.g. "011.25" (degrees from S)
+
+def sheet_layout(nd, w, h, nframes):
+    """Directions are rows. If that's taller than MAX_SHEET, the rows are split into side-by-side
+    blocks (each block = all frames for rows_per_block directions)."""
+    blocks = 1
+    while (nd // blocks) * h > MAX_SHEET and blocks < nd:
+        blocks *= 2
+    rpb = nd // blocks
+    return blocks, rpb, blocks * nframes * w, rpb * h
 STYLE_KEYS = ("pixels_per_meter", "camera_tilt_degrees", "floor_shape", "sun_strength",
               "sun_elevation_degrees", "sun_direction_degrees", "ambient_strength")
 FLOOR_SHAPES = [
@@ -490,8 +513,12 @@ def analyze(scene):
     if math.hypot((lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2) > 0.25 * max(size[0], size[1]) + 0.05:
         notes.append("Note: pin is off-center from the model's footprint")
     for it, frames in jobs:
-        if len(frames) * w > 16384 or len(dirs) * h > 16384:
-            notes.append(f"! Sheet '{it.name}' is over 16384 px. Raise 'Capture Every Nth Frame'")
+        blocks, rpb, sw, sh = sheet_layout(len(dirs), w, h, len(frames))
+        if sw > MAX_SHEET or sh > MAX_SHEET:
+            notes.append(f"! Sheet '{it.name}' would be {sw} x {sh} px (max {MAX_SHEET}). Raise 'Capture "
+                         f"Every Nth Frame', use fewer directions or a lower Art Resolution")
+        elif blocks > 1:
+            notes.append(f"Note: '{it.name}' sheet wrapped into {blocks} blocks of {rpb} directions")
     lines = [f"Model: {size[0]:.2f} x {size[1]:.2f} x {size[2]:.2f} m (W x D x H)",
              f"In pixels: {size[0]*ppm:.0f} x {size[1]*ppm:.0f} x {size[2]*ppm:.0f} px",
              f"Frame: {w} x {h} px, pin at ({w//2}, {h//2})",
@@ -499,7 +526,8 @@ def analyze(scene):
              f"1 m of ground north-south = {ppm * vs * math.sin(el):.1f} px "
              f"(ground_scale_y {vs * math.sin(el):.3f})"]
     for it, frames in jobs:
-        lines.append(f"Sheet '{it.name}': {len(frames)*w} x {len(dirs)*h} px ({len(frames)} fr, {len(dirs)} rows)")
+        b_, r_, sw_, sh_ = sheet_layout(len(dirs), w, h, len(frames))
+        lines.append(f"Sheet '{it.name}': {sw_} x {sh_} px ({len(frames)} fr, {len(dirs)} directions)")
     lines += notes
     return {"w": w, "h": h, "jobs": jobs, "text": "\n".join(lines), "ppm": ppm}
 
@@ -562,8 +590,9 @@ def render_sprites(context):
     gscale = vscale(p) * math.sin(math.radians(p.tilt))     # ground pixels north-south per pixel east-west
     feet = foot_radius(objs)
     data.update({"sprite": name, "pixels_per_meter": ppm, "camera_tilt_degrees": p.tilt,
-                 "floor_shape": p.floor_shape, "art_style": style_dict(p), "tool": "Sprite Studio 2.2",
+                 "floor_shape": p.floor_shape, "art_style": style_dict(p), "tool": "Sprite Studio 2.3",
                  "directions_row_order": dirs, "directions": nd, "pin_pixel_is_frame_center": True,
+                 "direction_angles_degrees": [round(i * 360.0 / nd, 4) for i in range(nd)],
                  "ground_scale_y": round(gscale, 4),
                  "foot_collider": {"radius_x": round(feet * ppm, 2),
                                    "radius_y": round(feet * ppm * gscale, 2)}})
@@ -574,9 +603,12 @@ def render_sprites(context):
             aname = safe(it.name)
             folder = os.path.join(tmp or base, aname)
             os.makedirs(folder, exist_ok=True)
-            sheet = np.zeros((h * nd, w * len(frames), 4), dtype=np.float32)
+            nf = len(frames)
+            blocks, rpb, sheet_w, sheet_h = sheet_layout(nd, w, h, nf)
+            sheet = np.zeros((sheet_h, sheet_w, 4), dtype=np.float32)
             for row, dname in enumerate(dirs):
                 turntable.rotation_euler.z = math.radians(360.0 / nd * row)
+                block, brow = divmod(row, rpb)
                 for i, f in enumerate(frames):
                     scene.frame_set(f)
                     file = os.path.join(folder, f"{name}_{aname}_{dname}_{i:03d}.png")
@@ -586,20 +618,22 @@ def render_sprites(context):
                     buf = np.empty(w * h * 4, dtype=np.float32)
                     img.pixels.foreach_get(buf)
                     bpy.data.images.remove(img)
-                    y = (nd - 1 - row) * h         # Blender images start at the bottom
-                    sheet[y:y + h, i * w:(i + 1) * w] = buf.reshape(h, w, 4)
+                    y = (rpb - 1 - brow) * h       # Blender images start at the bottom
+                    x = (block * nf + i) * w
+                    sheet[y:y + h, x:x + w] = buf.reshape(h, w, 4)
                     done += 1
                     wm.progress_update(done)
             turntable.rotation_euler.z = 0
             sheet_name = f"{name}_{aname}_sheet.png"
-            img = bpy.data.images.new("sheet", w * len(frames), h * nd, alpha=True)
+            img = bpy.data.images.new("sheet", sheet_w, sheet_h, alpha=True)
             img.pixels.foreach_set(sheet.ravel())
             img.filepath_raw = os.path.join(base, sheet_name)
             img.file_format = "PNG"
             img.save()
             bpy.data.images.remove(img)
             data["animations"][aname] = {
-                "sheet": sheet_name, "frames": len(frames), "rows": nd,
+                "sheet": sheet_name, "frames": nf, "rows": rpb, "columns": blocks * nf,
+                "direction_blocks": blocks, "rows_per_block": rpb,
                 "frame_width": w, "frame_height": h, "fps": round(fps, 3), "loop": p.loop}
         data["frame_width"], data["frame_height"] = w, h
         with open(json_path, "w") as fh:
