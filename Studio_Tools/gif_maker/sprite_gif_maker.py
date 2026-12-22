@@ -751,6 +751,7 @@ def run_app():
             self.pick_vars = []
             self._loading = False
             self._build()
+            self.after(50, self.fit_window)
             self.after(100, self._poll)
 
         # ------------------------------------------------------------ layout
@@ -763,10 +764,29 @@ def run_app():
             ttk.Button(top, text="Open Folder of Frames...", command=self.open_frames).pack(side="left", padx=6)
             ttk.Button(top, text="Open Folder of Sheets...", command=self.open_sheets).pack(side="left", padx=6)
 
+            # The bottom bar is packed before the middle, so the Create button always keeps its full height.
+            bottom = ttk.Frame(self)
+            bottom.pack(side="bottom", fill="x", padx=10, pady=(4, 12))
+            self.progress = ttk.Progressbar(bottom, length=300, mode="determinate")
+            self.progress.pack(side="left")
+            self.status = ttk.Label(bottom, text="Ready")
+            self.status.pack(side="left", padx=12)
+            self.create_btn = ttk.Button(bottom, text="Create", style="Create.TButton", command=self.on_create)
+            self.create_btn.pack(side="right")
+
             body = ttk.Frame(self)
             body.pack(fill="both", expand=True, padx=10, pady=4)
-            left = ttk.Frame(body)
-            left.pack(side="left", fill="y")
+            # The left side scrolls when the screen is too small for it (for example with 64 directions).
+            self.left_view = tk.Canvas(body, highlightthickness=0, borderwidth=0, background=style.lookup("TFrame", "background") or None)
+            self.left_bar = ttk.Scrollbar(body, orient="vertical", command=self.left_view.yview)
+            self.left_view.configure(yscrollcommand=self.left_bar.set)
+            self.left_view.pack(side="left", fill="y")
+            left = self.left = ttk.Frame(self.left_view)
+            self.left_view.create_window(0, 0, window=left, anchor="nw")
+            left.bind("<Configure>", lambda _e: self._fit_left())
+            self.left_view.bind("<Configure>", lambda _e: self._fit_left())
+            for name in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                self.bind_all(name, self._wheel, add="+")
             right = ttk.Frame(body)
             right.pack(side="left", fill="both", expand=True, padx=(14, 0))
 
@@ -863,19 +883,40 @@ def run_app():
             self.info = ttk.Label(right, text="", justify="left", wraplength=480)
             self.info.pack(anchor="w")
 
-            bottom = ttk.Frame(self)
-            bottom.pack(fill="x", padx=10, pady=(4, 12))
-            self.progress = ttk.Progressbar(bottom, length=300, mode="determinate")
-            self.progress.pack(side="left")
-            self.status = ttk.Label(bottom, text="Ready")
-            self.status.pack(side="left", padx=12)
-            self.create_btn = ttk.Button(bottom, text="Create", style="Create.TButton", command=self.on_create)
-            self.create_btn.pack(side="right")
-
             for var in (self.v_cols, self.v_rows, self.v_fps, self.v_msize, self.v_gsize, self.v_zoom, self.v_margin,
                         self.v_mfps, self.v_min, self.v_transp, self.v_gif, self.v_mp4, self.v_mode, self.v_layout,
                         self.v_names, self.v_spin):
                 var.trace_add("write", self._changed)
+
+        def _fit_left(self):
+            """Match the left side to its contents, and show its scrollbar only when it is needed."""
+            w, h = self.left.winfo_reqwidth(), self.left.winfo_reqheight()
+            self.left_view.configure(width=w, scrollregion=(0, 0, w, h))
+            tall = self.left_view.winfo_height()
+            if h > tall + 2 and tall > 1:
+                if not self.left_bar.winfo_ismapped():
+                    self.left_bar.pack(side="left", fill="y", after=self.left_view)
+            elif self.left_bar.winfo_ismapped():
+                self.left_bar.pack_forget()
+                self.left_view.yview_moveto(0)
+
+        def _wheel(self, event):
+            over = str(self.winfo_containing(event.x_root, event.y_root) or "")
+            if self.left_bar.winfo_ismapped() and over.startswith(str(self.left_view)) and not over.startswith(str(self.listbox)):
+                up = event.num == 4 or getattr(event, "delta", 0) > 0
+                self.left_view.yview_scroll(-2 if up else 2, "units")
+
+        def fit_window(self):
+            """Grow the window so everything fits, but never past the screen."""
+            self.update_idletasks()
+            self.left_view.configure(height=self.left.winfo_reqheight())
+            self.update_idletasks()
+            room_w, room_h = self.winfo_screenwidth() - 40, self.winfo_screenheight() - 110
+            w = min(max(self.winfo_width(), self.winfo_reqwidth()), room_w)
+            h = min(max(self.winfo_height(), self.winfo_reqheight()), room_h)
+            if w > self.winfo_width() or h > self.winfo_height():
+                self.geometry(f"{w}x{h}")
+            self.after_idle(self._fit_left)
 
         def _row(self, parent, r, label, widget):
             ttk.Label(parent, text=label).grid(row=r, column=0, sticky="w", padx=8, pady=3)
@@ -954,6 +995,7 @@ def run_app():
                 self.v_row.set(labels[self.row_index])
             if force_picks or len(labels) != len(self.pick_vars):
                 self._build_picks(reset=len(labels) != len(self.pick_vars))
+                self.fit_window()
 
         def _build_picks(self, reset=False):
             for w in self.pick_frame.winfo_children():
