@@ -1,0 +1,32 @@
+GIMP Palette
+Name: Example Game
+Columns: 8
+#
+ 59  16  32	Reds 1
+122  31  43	Reds 2
+194  59  54	Reds 3
+240 133  90	Reds 4
+ 90  48  24	Yellows 1
+168 100  30	Yellows 2
+230 169  46	Yellows 3
+255 232 138	Yellows 4
+ 22  48  43	Greens 1
+ 42  90  60	Greens 2
+ 91 154  69	Greens 3
+180 209 106	Greens 4
+ 20  26  60	Blues 1
+ 38  65 143	Blues 2
+ 63 127 214	Blues 3
+143 208 245	Blues 4
+ 46  28  27	Browns 1
+107  64  48	Browns 2
+169 116  74	Browns 3
+227 189 132	Browns 4
+107  48  48	Skin 1
+176 101  76	Skin 2
+227 154 114	Skin 3
+255 211 168	Skin 4
+ 27  26  38	Grays 1
+ 74  74  92	Grays 2
+142 144 160	Grays 3
+232 230 220	Grays 4

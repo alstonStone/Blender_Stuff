@@ -1,183 +1,129 @@
-# Sprite Studio 2.4 + Terrain Studio 1.1 + Icon Studio 1.0: how to use them
+# Studio Tools 3.0
 
-Versions in this package (December 2026): Sprite Studio 2.4, Terrain Studio 1.1, Icon Studio 1.0,
-Godot scripts: terrain_studio_builder.gd, terrain_building.gd, terrain_ground.gd, ui_icon.gd,
-run_terrain_import.gd.
-Sprite GIF Maker (gif_maker/sprite_gif_maker.py): GIF + MP4 previews of sprite sheets, 8 to 64 directions,
-with Compass layouts (a compact circle that can spin a big copy in the middle, or a square ring).
+Built and tested for **Blender 5.0.1** and **Godot 4.8**.
 
-Your game world is made of separate pieces, each placed freely in Godot:
+| In this folder | What it is |
+| - | - |
+| `studio_tools-3.0.0.zip` | The Blender add-on: **Style**, **Palette** and **Sprites** tabs. Don't unzip it |
+| `examples/` | A small knight and a game style to try first |
+| `gif_maker/` | Your GIF Maker, unchanged. It reads the new sheets |
+| `older_tools/` | Terrain Studio, Icon Studio and their Godot scripts. Keep using them until the new versions replace them |
+| `addon_source/` | The add-on's code, for reference only |
 
-| Piece | Make it with | In Godot it becomes |
-|---|---|---|
-| Ground (grass, dirt, stone) | Terrain Studio: **Ground Texture** | `TerrainGround` shapes you draw, any size or angle, stacked with Z Index |
-| Ground details (dirt patches, puddles, cracks) | Terrain Studio: **Decal** | Flat sprites placed anywhere, under characters |
-| Objects (trees, rocks, stairs) | Terrain Studio: **Prop** | Scenes with a sprite and a collision outline at the base |
-| Buildings and rooms | Terrain Studio: **Building / Room** | Layered scenes; the roof hides when the player walks in |
-| Characters and vehicles | **Sprite Studio** | `CharacterBody2D` + sprite sheet (8, 16, 32 or 64 directions) |
-| UI icons (items, portraits, buttons) | **Icon Studio** | `UIIcon` nodes (a TextureRect that can animate) |
+The old `sprite_studio.py` is replaced by this add-on.
 
-Nothing is locked to a grid. Characters move freely and bump into collision shapes.
 
----
+## 1. Install (once)
 
-## Part 1: Blender
+1. In Blender, open **Edit > Preferences > Get Extensions**.
+2. Click the small arrow at the top right and choose **Install from Disk**.
+3. Pick `studio_tools-3.0.0.zip`.
+4. In the 3D View, press **N**. You now have the **Style**, **Palette** and **Sprites** tabs, in every file you open.
 
-### Install the scripts (each time you open the studio file)
-1. Open your studio `.blend`, switch to the **Scripting** workspace, open `sprite_studio.py`,
-   `terrain_studio.py` and `icon_studio.py` in the Text Editor, and press **Run Script** (▶)
-   for each.
-2. In the 3D View press **N**. You get **Sprites**, **Terrain** and **Icons** tabs.
-3. Click **Set Up / Go To Terrain Studio**. Terrain work happens in its own scene called
-   "Terrain Studio" and never touches Sprite Studio's scene.
+Drag the left edge of that side panel to make it wider. It is easier to read.
 
-### Set the art style once
-1. In the **Art Style** box, set Art Resolution, Camera Tilt, Floor Shape and the light.
-   For a MOBA look use **Floor Shape: True Camera View** and **Camera Tilt: 60**
-   (Sprite Studio's defaults). Square stretches everything taller by 1 / sin(tilt).
-   In True view, multiply north-south movement by `ground_scale_y` (in the character's JSON).
-2. Click **Save**. This writes `art_style.json`.
-3. In Sprite Studio's tab, point to the same file and click **Load**.
+To update later, install the newer zip the same way.
 
-Every tool now renders at the same scale, camera angle and light.
-Hover over any setting to see what it changes.
 
-### Ground from textures you find online
-1. Download a texture set. Delit/albedo sets from Poly Haven or ambientCG are free (CC0).
-2. In **Texture Tools**, pick the colour map (e.g. `rocky_ground_diff_2k.jpg`) and click
-   **Make Texture Seamless**. You get `..._seamless.png` copies of the colour map and its
-   matching normal/roughness maps, all stitched along the same cut.
-3. In a new `.blend`, make a **plane at Z = 0**, any size (10 x 10 m is a good start).
-   Use the seamless maps at real-world scale; repeating them inside the plane is fine now.
-   Add 3D detail if you like (pebbles, grass clumps).
-4. Put each ground type in its own collection ("Grass", "Dirt"), or keep one per file.
-5. In Terrain Studio choose **What to Capture: Ground Texture**, Import Model, Render.
-   * **Make Edges Match: Stitch** works with any texture. The whole area repeats only every
-     10 m (or whatever size you made), so repetition is hard to spot.
-   * **Even Out Brightness** removes lighting differences bigger than that many meters.
+## 2. Try the example (5 minutes)
 
-Output: one PNG per ground, e.g. `Grass.png`.
+1. Open `examples/Example_Knight.blend`.
+2. In the **Style** tab, choose **Open Game Style** and pick `examples/art_style.json`.
+3. In the **Sprites** tab, press **Read Model**. The animations and materials appear.
+4. Under **3. Colors**, click the arrow beside *Tunic* and choose **Team Color 1**. Do the same for *Cape*.
+5. Under **5. Render**, press **Preview**. A sprite appears in the panel.
+6. Press **Render Sprite Sheets**. The files go to `examples/sprites/Example_Knight`.
 
-### Props (trees, rocks, stairs)
-* One prop per collection ("Oak", "Rock_1", "Stairs"); model them anywhere in the file.
-* **Views**: 4 or 8 is plenty for rocks and trees. You pick one view per placed copy in Godot.
-* **Collision: Ground Outline** follows where the object touches the ground (a tree's trunk,
-  not its canopy), so characters can walk behind tall things.
-* **Walkable** (stairs, bridges, rugs): no collision, always drawn under characters.
-* **Ground Shadow: Own Layer** saves the shadow as a separate sheet (needs Cycles).
 
-### Decals
-Flat things with see-through edges: a dirt patch, a puddle. One per collection, usually 1 view.
+## 3. Start your own game
 
-### Characters and vehicles in 16, 32 or 64 directions
-In Sprite Studio set **Directions** to 8, 16, 32 or 64. Direction 0 is S (facing down the screen),
-counting toward E; `direction_angles_degrees` in the JSON lists every angle.
-32 suits cars, 64 big ships and vehicles (each doubling halves the "jump" at the ends of a long
-object, but doubles the sheet size and render time; 64 is the practical maximum).
+1. **Style** tab > **New Game Style**. Save `art_style.json` in your **Godot project folder**.
+2. Choose Top-Down or Side View, the pixels per meter and a look.
+3. **Palette** tab: type hex values into a section's box and press Enter. You can paste a whole list at once.
+4. Press **Save**. This stores the style, the palette and every tool's own settings.
 
-Sheets are always in reading order (left to right, then top to bottom), which is how Godot
-numbers a Sprite2D's frames:
+After that, every Blender file you open picks up the same style. To switch games, use the menu beside Save.
 
-    frame = direction * frames + animation_frame          (a still image: frame = direction)
+When a style is loaded, every setting in every tab changes to match it. Settings in the box marked **Saved with the game** are part of the file too.
 
-Set the sprite's **Hframes** and **Vframes** to `hframes` and `vframes` from the JSON. Very tall
-sheets put several directions on each row (`directions_per_row`) to stay under 16384 px, but the
-frame numbers are the same either way.
+
+## 4. Make a sprite
+
+| Step | What to do |
+| - | - |
+| 1. Model | Open your character and press **Read Model**, or use **Import a Model**. Choose a Collection to capture only part of the file |
+| 2. Animations | Tick the ones you want. Choose Loop, Play Once or Back and Forth |
+| 3. Colors | Leave a material empty to match it automatically, or pick a palette section. Click its arrow for team colors and brightness |
+| 4. Files | Choose where to save. A folder inside your Godot project is best |
+| 5. Render | **Check** measures everything, **Preview** shows one frame, **Render Sprite Sheets** makes the files. Esc stops it |
+
+Your model isn't changed. The tool works in a temporary copy of the scene.
+
+**Model rules:** 1 Blender unit is 1 meter. The front of the character faces you in front view (numpad 1).
+
+**Modeling in gray:** give each part its own named material, then pick a palette section for each one.
+
+**Eyes or other dark parts too light?** Lower that material's **Brightness**.
+
+
+## 5. Use it in Godot
+
+This part assumes you have never done it before.
+
+1. Save your sprites inside the Godot project folder, or copy the whole sprite folder in. Switch to Godot and wait for the import to finish.
+2. For crisp pixels: **Project > Project Settings > Rendering > Textures > Default Texture Filter > Nearest**.
+3. Create a scene with a **CharacterBody2D**, and add an **AnimatedSprite2D** under it.
+4. Drag `Knight_frames.tres` from the FileSystem dock onto the sprite's **Sprite Frames** setting.
+5. Set the sprite's **Offset** to the numbers shown in Blender after rendering. They are also in the JSON file, under `offset`. The character's feet now stand on the node's position.
+6. To make it walk, right-click the CharacterBody2D, choose **Attach Script**, and paste this in:
+
 ```gdscript
-# From the character's JSON: directions, frames (per animation), ground_scale_y
-func show_heading(sprite: Sprite2D, velocity: Vector2, anim_frame: int) -> void:
-	# Undo the camera's foreshortening first, so the heading is the real direction on the ground.
-	var heading := atan2(velocity.x, velocity.y / ground_scale_y)    # 0 = S, PI/2 = E
-	var d := posmod(roundi(heading / (TAU / directions)), directions)
-	sprite.frame = d * frames + anim_frame
+extends CharacterBody2D
+
+const SPEED := 90.0
+const DIRECTIONS := ["S", "SE", "E", "NE", "N", "NW", "W", "SW"]
+const GROUND_SCALE_Y := 0.866025          # ground_scale_y in the JSON file
+
+@onready var sprite: AnimatedSprite2D = $AnimatedSprite2D
+
+func _physics_process(_delta: float) -> void:
+	var input := Input.get_vector("ui_left", "ui_right", "ui_up", "ui_down")
+	velocity = Vector2(input.x, input.y * GROUND_SCALE_Y) * SPEED
+	move_and_slide()
+	if input == Vector2.ZERO:
+		sprite.pause()
+	else:
+		sprite.play("Walk_" + direction_name(velocity))
+
+func direction_name(v: Vector2) -> String:
+	var heading := atan2(v.x, v.y / GROUND_SCALE_Y)
+	return DIRECTIONS[posmod(roundi(heading / (TAU / DIRECTIONS.size())), DIRECTIONS.size())]
 ```
 
-### UI icons (Icon Studio)
-1. Click **Set Up / Go To Icon Studio**, then **Load** the art style.
-2. Import any model file. Your character, prop and building files work as they are.
-   One icon per collection, or the whole file.
-3. **Look Down** and **Turn**: 0 and 0 is straight face-on. Try Look Down 10-20 and
-   Turn 20-30 so things look less flat.
-4. **Light: Match Game View** keeps the sun where it is relative to the viewer in the game,
-   so icons look lit like the object does on screen.
-5. **Size: Fit to Icon Size** fills e.g. 64 x 64. **True Game Scale** keeps sizes comparable
-   (times Size Multiplier).
-6. **Outline** (rounded or square) helps icons read on any background. With the shared palette
-   it uses the palette's darkest colour.
-7. Tick **Static Pose** and/or animations. Animated icons become a strip of frames; the size is
-   fitted over every frame so the icon doesn't jitter.
+This is for 8 directions, and an animation named *Walk*. The Godot add-on, which comes next, will do steps 4 to 6 for you. It will also turn on normal maps and team colors.
 
-### Pixel Art Look (all subjects)
-* **Supersample 2x or 4x**: much cleaner pixels from photo textures. 4x is slower.
-* **Colours: Limit Colours** picks the best N colours per render.
-  **Use Art Style Palette** snaps everything to one shared palette. Make it from a palette
-  PNG (e.g. from lospec.com) or from any image with **Make Palette From Image**, then
-  **Save** the art style so the palette is shared.
-* **Clean Stray Pixels** removes single-pixel speckle.
+**Using Sprite2D instead?** Set Hframes and Vframes from the JSON. `frame = direction * frames + animation_frame`, and raising `frame` by one plays the animation, then the next direction.
 
----
 
-## Part 2: Godot (4.3 or newer)
+## The files you get
 
-### One-time setup
-1. **Copy the scripts into your project.** In your computer's file manager, copy the
-   `terrain_studio` folder (the four `.gd` files) into your Godot project folder.
-   Godot picks them up automatically; you'll see `res://terrain_studio/` in the FileSystem dock.
-   No plugin to install.
-2. **Project > Project Settings > Rendering > Textures > Default Texture Filter = Nearest**,
-   so pixel art stays crisp.
-3. **Project > Project Settings > Rendering > 2D > Snap 2D Transforms to Pixel = On**
-   (turn on "Advanced Settings" at the top right of Project Settings to see it).
+| File | What it is |
+| - | - |
+| `Knight_Walk_sheet.png` | The sprite sheet |
+| `Knight_Walk_normal_sheet.png` | Which way each pixel faces, for lights in Godot |
+| `Knight_Walk_teammap_sheet.png` | Which pixels are team colors. Red = team color number, green = shade, blue = amount |
+| `Knight_Walk_Blue_sheet.png` | A finished sheet for one team, if you ticked Sheet per Team |
+| `Knight_Walk_shadow_sheet.png` | The ground shadow, if you ticked it. It has its own size and offset in the JSON |
+| `Knight_Walk_preview.gif` | A quick look at the animation |
+| `Knight_frames.tres` | Every animation and direction, ready for AnimatedSprite2D |
+| `Knight_sprite_data.json` | Sizes, offsets, directions, speeds and team colors |
 
-### Bring in what you rendered
-1. Copy a Terrain Studio output folder (PNGs + JSON) into your project, e.g. `res://terrain/props/`.
-   Wait for the import bar at the bottom right to finish.
-2. Double-click `terrain_studio/run_terrain_import.gd` to open it in the Script editor.
-3. Change `JSON_PATH` to that folder (or to one `_terrain_data.json` file).
-4. Menu **File > Run** (Ctrl+Shift+X). The Output panel lists what was made:
-   * Props, decals, buildings, rooms: one `.tscn` scene each, next to the JSON.
-   * Ground: `<name>_ground_preview.tscn`, a ready-made patch of each ground to look at.
-   * Icons (from Icon Studio's folder): `<item>_icon.tscn`, a UIIcon ready for your UI.
-   * Floor tiles: a TileSet `.tres`.
+If you edit a sheet in Aseprite and render again, the tool warns you and copies your version to `my_edits` first.
 
-### Draw ground
-1. In your map scene, add a node (**+** or Ctrl+A), search for **TerrainGround**, add it.
-2. In the Inspector set **Ground Texture** to your `Grass.png`.
-3. With the node selected, use the point tools in the toolbar above the 2D view:
-   **Create Points** (click to add corners, click the first point to close), then **Edit Points**.
-4. Add more TerrainGround nodes for paths and patches; higher **Z Index** draws on top.
-   Shapes can be any angle. The texture always lines up with the world, so pixels never get
-   rotated and two patches of the same ground always match.
-5. **Edge Wobble** gives natural, wavy edges (in pixels); 0 = straight edges.
-   Change **Wobble Seed** for a different pattern.
 
-### Use an icon in your UI
-Drag `<item>_icon.tscn` into a UI scene (inside a Control, e.g. a HBoxContainer).
-It works like a TextureRect. For animated icons, set **Animation** in the Inspector,
-or from code: `$SwordIcon.play("Spin")`.
+## Not finished yet
 
-### Suggested map layout
-```
-Map (Node2D)
-├─ Ground (Node2D)                 ← TerrainGround nodes, Z Index -20 .. -10
-├─ Decals (Node2D)                 ← decal scenes (they draw under characters by themselves)
-├─ NavigationRegion2D              ← for minion/AI pathfinding (bake after placing props)
-└─ World (Node2D, Y Sort Enabled)  ← props, buildings, the player, enemies
-```
-* **Place a prop:** drag its `.tscn` from the FileSystem dock into `World`. In the Inspector,
-  set **View** (0 = S; with 8 views: 0 S, 1 SE, 2 E, 3 NE, 4 N, 5 NW, 6 W, 7 SW).
-  Its collision shape turns with it.
-* **Player:** a `CharacterBody2D` in `World`, with a small `CollisionShape2D` circle at the
-  feet. The sprite's pin is at the feet, so Y-sorting works with every prop.
-* **Enterable buildings:** add your player to the group `player`
-  (Node dock > Groups). Walking in hides the roof and fades the front walls.
-  Add wall collision yourself, so doorways are where you want them.
-* **Pathfinding:** select the NavigationRegion2D, draw its outline around the map,
-  then **Bake NavigationPolygon**. It cuts out every prop's collision shape.
-
-### Good to know
-* The camera angle is fixed for the whole game: the art is pre-rendered from one tilt.
-  Follow and zoom freely, but don't rotate the camera.
-* Don't rotate prop scenes; pick a View instead. Rotating a pre-rendered sprite tilts its
-  trunk and its lighting.
-* Don't scale TerrainGround nodes; move their points instead (scaling would stretch the texture).
+- **Equipment layers** come in a later step.
+- **Painted models** use Closest, or the brightness of the painting along one ramp. Splitting one painted texture into several ramps isn't built.
+- **Fire and smoke** have not been tested. The Scene Timeline entry and glow backgrounds are there to try.
+- **Shadows** in a level Side View aren't possible, because the camera can't see the ground.

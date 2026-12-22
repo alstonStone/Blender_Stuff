@@ -1,0 +1,224 @@
+{
+  "format": "art_style",
+  "version": 2,
+  "pixels_per_meter": 32,
+  "game_name": "Example Game",
+  "view": "TOP_DOWN",
+  "top_down": {
+    "camera_tilt_degrees": 60.0,
+    "floor_shape": "TRUE",
+    "sun_elevation_degrees": 40.0,
+    "sun_direction_degrees": -35.0
+  },
+  "side_view": {
+    "camera_tilt_degrees": 0.0,
+    "sun_elevation_degrees": 40.0,
+    "sun_direction_degrees": -12.0
+  },
+  "light": {
+    "sun_strength": 2.2,
+    "sun_color": [
+      1.0,
+      1.0,
+      1.0
+    ],
+    "shadow_softness_degrees": 0.0,
+    "ambient_strength": 0.4,
+    "ambient_color": [
+      1.0,
+      1.0,
+      1.0
+    ],
+    "fill_strength": 0.0,
+    "rim_strength": 0.0
+  },
+  "color_limit": 32,
+  "team_colors": {
+    "per_character": 2,
+    "teams": [
+      {
+        "name": "Red",
+        "sections": [
+          "Reds",
+          ""
+        ]
+      },
+      {
+        "name": "Blue",
+        "sections": [
+          "Blues",
+          ""
+        ]
+      }
+    ]
+  },
+  "renderer": "CYCLES",
+  "render_quality": 64,
+  "max_picture_size": 4096,
+  "look": {
+    "name": "Tinted Outline",
+    "look_type": "PIXEL",
+    "bands": "4",
+    "recolor": "RAMP",
+    "one_ramp": "",
+    "outline": "TINTED",
+    "outer": true,
+    "lines": true,
+    "thickness": 1,
+    "auto_dark": true,
+    "dark_color": [
+      0.07,
+      0.06,
+      0.1
+    ],
+    "cleanup": true,
+    "dither": false,
+    "balance": 0.0
+  },
+  "camera_tilt_degrees": 60.0,
+  "floor_shape": "TRUE",
+  "sun_strength": 2.2,
+  "sun_elevation_degrees": 40.0,
+  "sun_direction_degrees": -35.0,
+  "ambient_strength": 0.4,
+  "saved_looks": {},
+  "palette": [
+    "3b1020",
+    "7a1f2b",
+    "c23b36",
+    "f0855a",
+    "5a3018",
+    "a8641e",
+    "e6a92e",
+    "ffe88a",
+    "16302b",
+    "2a5a3c",
+    "5b9a45",
+    "b4d16a",
+    "141a3c",
+    "26418f",
+    "3f7fd6",
+    "8fd0f5",
+    "2e1c1b",
+    "6b4030",
+    "a9744a",
+    "e3bd84",
+    "6b3030",
+    "b0654c",
+    "e39a72",
+    "ffd3a8",
+    "1b1a26",
+    "4a4a5c",
+    "8e90a0",
+    "e8e6dc"
+  ],
+  "palette_sections": [
+    {
+      "name": "Reds",
+      "dark_to_light": true,
+      "colors": [
+        "3b1020",
+        "7a1f2b",
+        "c23b36",
+        "f0855a"
+      ]
+    },
+    {
+      "name": "Oranges",
+      "dark_to_light": true,
+      "colors": []
+    },
+    {
+      "name": "Yellows",
+      "dark_to_light": true,
+      "colors": [
+        "5a3018",
+        "a8641e",
+        "e6a92e",
+        "ffe88a"
+      ]
+    },
+    {
+      "name": "Greens",
+      "dark_to_light": true,
+      "colors": [
+        "16302b",
+        "2a5a3c",
+        "5b9a45",
+        "b4d16a"
+      ]
+    },
+    {
+      "name": "Blues",
+      "dark_to_light": true,
+      "colors": [
+        "141a3c",
+        "26418f",
+        "3f7fd6",
+        "8fd0f5"
+      ]
+    },
+    {
+      "name": "Purples",
+      "dark_to_light": true,
+      "colors": []
+    },
+    {
+      "name": "Pinks",
+      "dark_to_light": true,
+      "colors": []
+    },
+    {
+      "name": "Browns",
+      "dark_to_light": true,
+      "colors": [
+        "2e1c1b",
+        "6b4030",
+        "a9744a",
+        "e3bd84"
+      ]
+    },
+    {
+      "name": "Skin",
+      "dark_to_light": true,
+      "colors": [
+        "6b3030",
+        "b0654c",
+        "e39a72",
+        "ffd3a8"
+      ]
+    },
+    {
+      "name": "Grays",
+      "dark_to_light": true,
+      "colors": [
+        "1b1a26",
+        "4a4a5c",
+        "8e90a0",
+        "e8e6dc"
+      ]
+    }
+  ],
+  "palette_file": "Example_Game_palette.gpl",
+  "tools": {
+    "sprite_studio": {
+      "count": "8",
+      "sides": "RIGHT",
+      "frame_mode": "SNUG",
+      "border": 0,
+      "step": 1,
+      "motion": "KEEP",
+      "anchor": "ROOT",
+      "save_tres": true,
+      "save_normal": true,
+      "save_map": true,
+      "save_teams": false,
+      "save_shadow": false,
+      "shadow_strength": 0.4,
+      "save_frames": false,
+      "save_gif": true,
+      "folder": "sprites",
+      "res_folder": "res://sprites"
+    }
+  }
+}

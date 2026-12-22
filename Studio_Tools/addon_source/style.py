@@ -1,0 +1,613 @@
+"""The game style: one set of choices shared by every tool, saved in art_style.json."""
+import json
+import os
+import re
+import bpy
+from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty,
+                       StringProperty)
+from . import palette_io, pixels
+
+PATH_OPTIONS = {"PATH_SUPPORTS_BLEND_RELATIVE"}
+TOOLS = {}          # tool name -> (function that finds its settings, [(json key, property name)])
+RENAMED = []       # functions told when a palette section gets a new name
+_games = None       # [{"name", "path"}], newest first
+
+
+def safe(name):
+    return re.sub(r"[^\w .\-]+", "_", name).strip(" .") or "untitled"
+
+
+def get(context_or_scene):
+    return getattr(context_or_scene, "scene", context_or_scene).studio_style
+
+
+# ---------------------------------------------------------------- choices
+VIEWS = [("TOP_DOWN", "Top-Down", "The camera looks down at the ground, from low (you see fronts) to straight overhead"),
+         ("SIDE", "Side View", "The camera looks straight at the model from the side, like a platformer or fighting game")]
+FLOORS = [("TRUE", "Natural", "Real proportions. Ground looks squashed from north to south, as a real camera sees it"),
+          ("SQUARE", "Square", "A square floor tile stays square on screen, but everything is stretched taller")]
+PPM = [(str(n), f"{n} pixels per meter", f"A 1 meter ball is {n} pixels wide. " + t) for n, t in (
+    (16, "Small, chunky pixels"), (32, "Classic pixel art"), (64, "Detailed pixel art"), (128, "Very detailed, large pictures"))
+    ] + [("CUSTOM", "Custom", "Type your own number of pixels per meter")]
+LOOK_TYPES = [("PIXEL", "Pixel Art", "Every pixel is one solid color, with clean shapes and optional outlines"),
+              ("SMOOTH", "Smooth", "Ordinary Blender rendering with soft shading and soft edges")]
+BANDS = [("0", "Smooth Shading", "Light fades gradually. With a ramp, every color of the ramp is used"),
+         ("1", "1 Shade (Flat)", "No light or shadow, one color for each part"),
+         ("2", "2 Shades", "Light and shadow only"), ("3", "3 Shades", "Shadow, middle and light"),
+         ("4", "4 Shades", "Deep shadow, shadow, light and highlight"), ("5", "5 Shades", "The softest banded shading")]
+RECOLORS = [("ORIGINAL", "Original", "Keep the model's own colors"),
+            ("CLOSEST", "Closest", "Each pixel becomes the nearest color in your palette"),
+            ("RAMP", "Ramp", "Each material uses one section of your palette, and the light picks the shade. "
+                             "Materials you haven't set use the section closest to their color"),
+            ("ONE_RAMP", "One Ramp for Everything", "The whole picture uses a single section, like an old handheld game")]
+OUTLINES = [("NONE", "None", "No lines"), ("DARK", "Dark", "Lines in one dark color"),
+            ("TINTED", "Tinted", "Lines use a darker shade of the part they surround")]
+RENDERERS = [("CYCLES", "Cycles", "Accurate light and shadow. Tested the most"),
+             ("EEVEE", "EEVEE", "Uses your graphics card. Can be faster, with less accurate shadows")]
+SIZES = [(str(n), f"{n} x {n}", t) for n, t in ((2048, "Safe for very old phones"), (4096, "Safe for phones and computers"),
+         (8192, "Computers only"), (16384, "Recent computers only. The largest Godot can use"))]
+LIMITS = [(str(n), f"{n} colors", f"Warn when the palette reaches {n} colors") for n in (16, 32, 64, 128, 256)]
+
+LIGHT_PRESETS = {
+    "Daylight": dict(sun_strength=2.2, sun_color=(1, 1, 1), sun_softness=0, ambient=.4, ambient_color=(1, 1, 1), fill=0, rim=0),
+    "Overcast": dict(sun_strength=1.2, sun_color=(.95, .98, 1), sun_softness=30, ambient=.7, ambient_color=(.93, .96, 1), fill=.2, rim=0),
+    "Sunset": dict(sun_strength=2.3, sun_color=(1, .78, .55), sun_softness=0, ambient=.36, ambient_color=(.8, .75, 1), fill=0, rim=.6),
+    "Night": dict(sun_strength=1.1, sun_color=(.65, .78, 1), sun_softness=0, ambient=.3, ambient_color=(.6, .7, 1), fill=0, rim=.4)}
+LOOK_KEYS = ("look_type", "bands", "recolor", "one_ramp", "outline", "outer", "lines", "thickness", "auto_dark", "dark_color",
+             "cleanup", "dither", "balance")
+_BASE = dict(look_type="PIXEL", bands="4", recolor="RAMP", one_ramp="", outline="TINTED", outer=True, lines=True, thickness=1,
+             auto_dark=True, dark_color=(.07, .06, .1), cleanup=True, dither=False, balance=0.0)
+LOOKS = {"Original Colors": {**_BASE, "bands": "0", "recolor": "ORIGINAL", "outline": "NONE", "outer": False, "lines": False},
+         "Clean": {**_BASE, "outline": "DARK"}, "Tinted Outline": dict(_BASE),
+         "Four-Color Retro": {**_BASE, "recolor": "ONE_RAMP", "outline": "DARK"},
+         "Flat": {**_BASE, "bands": "1", "outline": "DARK"},
+         "Smooth": {**_BASE, "look_type": "SMOOTH", "bands": "0", "recolor": "ORIGINAL", "outline": "NONE", "outer": False, "lines": False}}
+RETRO = [(15, 42, 28), (47, 95, 58), (127, 166, 80), (211, 224, 138)]
+SECTIONS = ("Reds", "Oranges", "Yellows", "Greens", "Blues", "Purples", "Pinks", "Browns", "Skin", "Grays")
+
+
+# ---------------------------------------------------------------- change tracking
+_quiet = 0
+
+
+class quiet:
+    """While loading, property changes don't count as unsaved edits."""
+    def __enter__(self):
+        global _quiet
+        _quiet += 1
+
+    def __exit__(self, *_):
+        global _quiet
+        _quiet -= 1
+
+
+def changed(self, context):
+    if _quiet:
+        return
+    sc = self.id_data
+    if isinstance(sc, bpy.types.Scene) and hasattr(sc, "studio_style"):
+        with quiet():
+            sc.studio_style.dirty = True
+
+
+# ---------------------------------------------------------------- palette data
+def _srgb255(c):
+    return tuple(int(round(min(max(v, 0), 1) * 255)) for v in c)
+
+
+def _hex_get(self):
+    return palette_io.to_hex(_srgb255(self.color))
+
+
+def _hex_set(self, value):
+    got = palette_io.hexes(value)
+    if got:
+        self.color = [v / 255 for v in got[0]]
+
+
+class ST_PalColor(bpy.types.PropertyGroup):
+    color: FloatVectorProperty(name="Color", subtype="COLOR_GAMMA", size=3, min=0, max=1, update=changed,
+                               description="Click to change this color with a color wheel or a hex value")
+    hex: StringProperty(name="Hex", get=_hex_get, set=_hex_set, description="This color as a hex value, such as c23b36")
+
+
+def add_colors(section, colors):
+    have = {_srgb255(c.color) for c in section.colors}
+    n = 0
+    for c in colors:
+        if tuple(c) not in have:
+            section.colors.add().color = [v / 255 for v in c]
+            have.add(tuple(c))
+            n += 1
+    if section.sort:
+        sort_section(section)
+    return n
+
+
+def sort_section(section):
+    cols = sorted((_srgb255(c.color) for c in section.colors), key=lambda c: pixels.oklab(c)[0])
+    for item, c in zip(section.colors, cols):
+        item.color = [v / 255 for v in c]
+
+
+def _on_add(self, context):
+    if not self.add:
+        return
+    found = palette_io.hexes(self.add)
+    self.add = ""
+    if found:
+        add_colors(self, found)
+        changed(self, context)
+
+
+def _on_sort(self, context):
+    if self.sort:
+        sort_section(self)
+    changed(self, context)
+
+
+def _on_section_name(self, context):
+    st = self.id_data.studio_style
+    twins = [s for s in st.sections if s.name == self.name]
+    if len(twins) > 1:                                               # names must differ, materials point at them
+        base, i = re.sub(r" \d+$", "", self.name) or "Section", 2
+        while any(s.name == f"{base} {i}" for s in st.sections):
+            i += 1
+        self.name = f"{base} {i}"
+        return                                                       # setting the name runs this again
+    if self.prev and self.prev != self.name and not _quiet:          # materials and teams follow a renamed section
+        for t in st.teams:
+            for p in t.picks:
+                if p.ramp == self.prev:
+                    p.ramp = self.name
+        if st.one_ramp == self.prev:
+            st.one_ramp = self.name
+        for fn in RENAMED:
+            fn(self.id_data, self.prev, self.name)
+    self.prev = self.name
+    changed(self, context)
+
+
+class ST_PalSection(bpy.types.PropertyGroup):
+    name: StringProperty(name="Section Name", update=_on_section_name, description="The name of this group of colors. Materials and teams use it")
+    prev: StringProperty()
+    colors: CollectionProperty(type=ST_PalColor)
+    sort: BoolProperty(name="Keep Dark to Light", default=True, update=_on_sort,
+                       description="Sort this section from dark to light, so it works as a ramp. Turn off to arrange it by hand")
+    open: BoolProperty(name="Edit Colors", default=False, description="Show every color with its hex value, and buttons to move or remove it")
+    add: StringProperty(name="Add Hex", update=_on_add,
+                        description="Type a hex value and press Enter to add a color. You can paste a whole list at once")
+
+
+def ramp(section):
+    cols = [_srgb255(c.color) for c in section.colors]
+    return sorted(cols, key=lambda c: pixels.oklab(c)[0]) if section.sort else cols
+
+
+def sections_dict(st):
+    return {s.name: ramp(s) for s in st.sections if len(s.colors)}
+
+
+def all_colors(st, only=None):
+    out = []
+    for n, cols in sections_dict(st).items():
+        if only is None or n in only:
+            out += [c for c in cols if c not in out]
+    return out
+
+
+# ---------------------------------------------------------------- teams
+MAX_TEAM = 8
+
+
+class ST_TeamPick(bpy.types.PropertyGroup):
+    ramp: StringProperty(name="Palette Section", update=changed, description="The section of your palette this team uses for this team color")
+
+
+class ST_Team(bpy.types.PropertyGroup):
+    name: StringProperty(name="Team Name", update=changed, description="Used in file names, such as Red or Blue")
+    picks: CollectionProperty(type=ST_TeamPick)
+
+
+def fit_teams(st):
+    if not len(st.teams):
+        st.teams.add().name = "Team 1"
+    for t in st.teams:
+        while len(t.picks) < MAX_TEAM:
+            t.picks.add()
+
+
+class ST_Look(bpy.types.PropertyGroup):
+    data: StringProperty()
+
+
+def P(kind, name, tip, **k):
+    k.setdefault("update", changed)
+    return kind(name=name, description=tip, **k)
+
+
+class ST_Style(bpy.types.PropertyGroup):
+    ready: BoolProperty()
+    dirty: BoolProperty()
+    path: StringProperty()
+    palette_file: StringProperty()
+    game_name: P(StringProperty, "Game Name", "The name of your game. Used for the list of games and the palette file", default="My Game")
+
+    view: P(EnumProperty, "View", "How the game's camera looks at the world", items=VIEWS, default="TOP_DOWN")
+    tilt_top: P(FloatProperty, "Angle", "15 = low, you see mostly fronts. 90 = straight down, you see only tops", default=60, min=15, max=90, precision=1)
+    tilt_side: P(FloatProperty, "Tilt", "0 = level, the floor is just a line, like Mario. Higher shows the top of the floor, like a fighting game",
+                 default=0, min=0, max=30, precision=1)
+    floor_shape: P(EnumProperty, "Floor Shape", "How the ground looks on screen", items=FLOORS, default="TRUE")
+    ppm_choice: P(EnumProperty, "Pixels", "How many pixels 1 meter takes up. Use one value for the whole game", items=PPM, default="32")
+    ppm_custom: P(IntProperty, "Pixels per Meter", "Your own number of pixels for 1 meter", default=48, min=1, max=1024)
+
+    sun_strength: P(FloatProperty, "Sun Strength", "Higher = brighter lit sides and stronger contrast with the shadows", default=2.2, min=0, max=20)
+    sun_color: P(FloatVectorProperty, "Sun Color", "The color of the sunlight. A Ramp ignores it, because its colors come from your palette",
+                 subtype="COLOR", size=3, min=0, max=1, default=(1, 1, 1))
+    sun_softness: P(FloatProperty, "Shadow Softness", "0 = shadows with hard edges. Higher = softer edges, and slower renders", default=0, min=0, max=90)
+    elev_top: P(FloatProperty, "Sun Height", "Low = long shadows and lit sides. High = short shadows and lit tops", default=40, min=5, max=90)
+    dir_top: P(FloatProperty, "Sun Direction", "Where the light comes from on screen. Negative = from the left, positive = from the right", default=-35, min=-180, max=180)
+    elev_side: P(FloatProperty, "Sun Height", "Low = lit fronts. High = lit tops", default=40, min=5, max=90)
+    dir_side: P(FloatProperty, "Sun Direction", "Where the light comes from on screen. Negative = from the left, positive = from the right", default=-12, min=-180, max=180)
+    ambient: P(FloatProperty, "Ambient Light", "Soft light from everywhere. Higher = brighter shadows", default=.4, min=0, max=5)
+    ambient_color: P(FloatVectorProperty, "Ambient Color", "The color of the light inside the shadows. A Ramp ignores it", subtype="COLOR", size=3, min=0, max=1, default=(1, 1, 1))
+    fill: P(FloatProperty, "Fill Light", "Brightens the side facing away from the sun", default=0, min=0, max=10)
+    rim: P(FloatProperty, "Rim Light", "Brightens the edges from behind, so the model stands out", default=0, min=0, max=10)
+
+    look_name: StringProperty(default="Tinted Outline")
+    custom_looks: CollectionProperty(type=ST_Look)
+    look_type: P(EnumProperty, "Look", "The kind of picture to make", items=LOOK_TYPES, default="PIXEL")
+    bands: P(EnumProperty, "Shades", "How many steps the light has, from shadow to highlight", items=BANDS, default="4")
+    recolor: P(EnumProperty, "Colors", "Where the colors of the picture come from", items=RECOLORS, default="RAMP")
+    one_ramp: P(StringProperty, "Section to Use", "The palette section used for the whole picture. Empty = a classic set of four greens")
+    outline: P(EnumProperty, "Outline", "The kind of lines drawn around shapes", items=OUTLINES, default="TINTED")
+    outer: P(BoolProperty, "Outside", "Draw the line around the whole model", default=True)
+    lines: P(BoolProperty, "Between Parts", "Draw lines where one part passes in front of another, such as an arm over the body", default=True)
+    thickness: P(IntProperty, "Thickness", "Width of the line around the outside, in pixels", default=1, min=1, max=8)
+    auto_dark: P(BoolProperty, "Darkest in Palette", "The dark outline takes the darkest color in your palette", default=True)
+    dark_color: P(FloatVectorProperty, "Outline Color", "The color of the dark outline", subtype="COLOR_GAMMA", size=3, min=0, max=1, default=(.07, .06, .1))
+    cleanup: P(BoolProperty, "Clean Up", "Remove lone pixels, and pixels that blink for a single frame", default=True)
+    dither: P(BoolProperty, "Dithering", "Blend neighboring shades with a checker pattern", default=False)
+    balance: P(FloatProperty, "Brightness", "Higher = more of the model uses its light shades. Lower = more uses its dark shades", default=0, min=-1, max=1)
+
+    sections: CollectionProperty(type=ST_PalSection)
+    color_limit: P(EnumProperty, "Color Limit", "Warn when the palette reaches this many colors. You can still add more", items=LIMITS, default="32")
+    team_slots: P(IntProperty, "Colors per Character", "How many different team colors one character can have, such as a main color and a trim color",
+                  default=2, min=1, max=MAX_TEAM)
+    teams: CollectionProperty(type=ST_Team)
+
+    renderer: P(EnumProperty, "Renderer", "The Blender renderer every tool uses", items=RENDERERS, default="CYCLES")
+    samples: P(IntProperty, "Quality", "Used by the Smooth look and by soft shadows. Higher = less grain, but slower", default=64, min=1, max=4096)
+    max_size: P(EnumProperty, "Largest Picture", "Bigger sheets are split into several pictures", items=SIZES, default="4096")
+
+
+def ppm(st):
+    return float(st.ppm_custom if st.ppm_choice == "CUSTOM" else st.ppm_choice)
+
+
+def tilt(st):
+    return st.tilt_side if st.view == "SIDE" else st.tilt_top
+
+
+def square(st):
+    return st.view == "TOP_DOWN" and st.floor_shape == "SQUARE"
+
+
+def sun(st):
+    return (st.elev_side, st.dir_side) if st.view == "SIDE" else (st.elev_top, st.dir_top)
+
+
+def dark(st):
+    cols = all_colors(st)
+    if st.auto_dark and cols:
+        return min(cols, key=lambda c: pixels.oklab(c)[0])
+    return _srgb255(st.dark_color)
+
+
+# ---------------------------------------------------------------- looks
+def look_values(st, name=None):
+    """The settings of a look, by name, or the current ones."""
+    if name:
+        if name in LOOKS:
+            return dict(LOOKS[name])
+        item = st.custom_looks.get(name)
+        if item:
+            return {**_BASE, **json.loads(item.data)}
+    return {k: (tuple(round(float(v), 6) for v in getattr(st, k)) if k == "dark_color" else getattr(st, k)) for k in LOOK_KEYS}
+
+
+def apply_look(st, name):
+    for k, v in look_values(st, name).items():
+        try:
+            setattr(st, k, v)
+        except (TypeError, ValueError):
+            pass
+    st.look_name = name
+
+
+def same_look(a, b):
+    return all((all(abs(x - y) < 1e-3 for x, y in zip(a[k], b[k])) if k == "dark_color" else
+                (abs(a[k] - b[k]) < 1e-4 if isinstance(a[k], float) else a[k] == b[k])) for k in LOOK_KEYS)
+
+
+def look_label(st):
+    known = st.look_name in LOOKS or st.look_name in st.custom_looks
+    if not known:
+        return st.look_name or "Custom"
+    return st.look_name + ("" if same_look(look_values(st), look_values(st, st.look_name)) else " (changed)")
+
+
+# ---------------------------------------------------------------- file
+FIELDS = [("game_name", "game_name"), ("view", "view"), ("top_down.camera_tilt_degrees", "tilt_top"), ("top_down.floor_shape", "floor_shape"),
+          ("top_down.sun_elevation_degrees", "elev_top"), ("top_down.sun_direction_degrees", "dir_top"),
+          ("side_view.camera_tilt_degrees", "tilt_side"), ("side_view.sun_elevation_degrees", "elev_side"),
+          ("side_view.sun_direction_degrees", "dir_side"), ("light.sun_strength", "sun_strength"), ("light.sun_color", "sun_color"),
+          ("light.shadow_softness_degrees", "sun_softness"), ("light.ambient_strength", "ambient"), ("light.ambient_color", "ambient_color"),
+          ("light.fill_strength", "fill"), ("light.rim_strength", "rim"), ("color_limit", "color_limit"),
+          ("team_colors.per_character", "team_slots"), ("renderer", "renderer"), ("render_quality", "samples"),
+          ("max_picture_size", "max_size"), ("look.name", "look_name")] + [("look." + k, k) for k in LOOK_KEYS]
+OLD = {"camera_tilt_degrees": "tilt_top", "floor_shape": "floor_shape", "sun_strength": "sun_strength",
+       "sun_elevation_degrees": "elev_top", "sun_direction_degrees": "dir_top", "ambient_strength": "ambient"}
+
+
+def plain(v):
+    if isinstance(v, (str, bool, int)):
+        return v
+    if isinstance(v, float):
+        return round(v, 5)
+    return [round(float(x), 5) for x in v]
+
+
+def put(d, key, v):
+    *head, last = key.split(".")
+    for k in head:
+        d = d.setdefault(k, {})
+    d[last] = v
+
+
+def pick(d, key):
+    for k in key.split("."):
+        if not isinstance(d, dict) or k not in d:
+            return None
+        d = d[k]
+    return d
+
+
+def assign(target, attr, v):
+    """Set one property from JSON. Wrong or outdated values are skipped, not fatal."""
+    prop = target.bl_rna.properties.get(attr)
+    if v is None or prop is None:
+        return
+    try:
+        if prop.type == "ENUM":
+            v = str(v)
+        elif prop.type == "INT":
+            v = int(v)
+        elif prop.type == "FLOAT" and not getattr(prop, "is_array", False):
+            v = float(v)
+        setattr(target, attr, v)
+    except (TypeError, ValueError):
+        print(f"Studio Tools: skipped '{attr}' in the style file, because {v!r} is not a valid value")
+
+
+def to_dict(scene):
+    st = scene.studio_style
+    d = {"format": "art_style", "version": 2, "pixels_per_meter": ppm(st)}
+    if d["pixels_per_meter"].is_integer():
+        d["pixels_per_meter"] = int(d["pixels_per_meter"])
+    for key, attr in FIELDS:
+        put(d, key, plain(getattr(st, attr)))
+    d["max_picture_size"], d["color_limit"] = int(st.max_size), int(st.color_limit)
+    # the names the first versions of the tools used, for the view in use
+    d.update(camera_tilt_degrees=plain(tilt(st)), floor_shape=st.floor_shape, sun_strength=plain(st.sun_strength),
+             sun_elevation_degrees=plain(sun(st)[0]), sun_direction_degrees=plain(sun(st)[1]), ambient_strength=plain(st.ambient))
+    d["saved_looks"] = {l.name: json.loads(l.data) for l in st.custom_looks}
+    d["palette"] = [palette_io.to_hex(c) for c in all_colors(st)]
+    d["palette_sections"] = [{"name": s.name, "dark_to_light": s.sort, "colors": [palette_io.to_hex(c) for c in ramp(s)]} for s in st.sections]
+    d["palette_file"] = st.palette_file
+    d["team_colors"]["teams"] = [{"name": t.name, "sections": [p.ramp for p in t.picks[:st.team_slots]]} for t in st.teams]
+    d["tools"] = {}
+    for tool, (find, fields) in TOOLS.items():
+        p = find(scene)
+        d["tools"][tool] = {}
+        for key, attr in fields:
+            v = getattr(p, attr)
+            if p.bl_rna.properties[attr].subtype == "DIR_PATH":
+                v = store_path(v, st)
+            put(d["tools"][tool], key, plain(v))
+    return d
+
+
+def store_path(v, st):
+    """Folders are saved relative to the style file, so the project can move between computers."""
+    full = bpy.path.abspath(v) if v else ""
+    if full and st.path:
+        try:
+            return os.path.relpath(full, os.path.dirname(st.path)).replace("\\", "/")
+        except ValueError:
+            pass
+    return full.replace("\\", "/")
+
+
+def set_sections(st, sections):
+    st.sections.clear()
+    for n, cols in sections:
+        s = st.sections.add()
+        s.name = n
+        s.sort = False
+        for c in cols:
+            s.colors.add().color = [v / 255 for v in c]
+        ls = [pixels.oklab(c)[0] for c in cols]
+        s.sort = all(a <= b + 1e-6 for a, b in zip(ls, ls[1:]))
+
+
+def ensure(scene):
+    st = scene.studio_style
+    with quiet():
+        have = {s.name for s in st.sections}
+        if not have:
+            for n in SECTIONS:
+                st.sections.add().name = n
+        fit_teams(st)
+        st.ready = True
+
+
+def from_dict(scene, d, folder=""):
+    st = scene.studio_style
+    with quiet():
+        old = int(d.get("version", 1)) < 2
+        if old:
+            for key, attr in OLD.items():
+                assign(st, attr, d.get(key))
+        for key, attr in FIELDS:
+            assign(st, attr, pick(d, key))
+        n = d.get("pixels_per_meter")
+        if n:
+            whole = str(int(n)) if float(n).is_integer() else ""
+            if whole in {i[0] for i in PPM}:
+                st.ppm_choice = whole
+            else:
+                st.ppm_choice, st.ppm_custom = "CUSTOM", max(1, int(round(float(n))))
+        if "saved_looks" in d:
+            st.custom_looks.clear()
+            for n, v in d["saved_looks"].items():
+                l = st.custom_looks.add()
+                l.name, l.data = n, json.dumps(v)
+        st.palette_file = d.get("palette_file", "") or ""
+        file = os.path.join(folder, st.palette_file) if st.palette_file else ""
+        secs = d.get("palette_sections")
+        if file and os.path.isfile(file):                               # the .gpl is the master copy
+            try:
+                _, got, _ = palette_io.read(file)
+                empty = [(s["name"], []) for s in secs or [] if s["name"] not in {g[0] for g in got}]
+                order = {s["name"]: i for i, s in enumerate(secs or [])}
+                set_sections(st, sorted(got + empty, key=lambda s: order.get(s[0], 999)))
+            except (ValueError, OSError) as e:
+                print("Studio Tools: could not read the palette file:", e)
+                secs and set_sections(st, [(s["name"], palette_io.hexes(" ".join(s["colors"]))) for s in secs])
+        elif secs is not None:
+            set_sections(st, [(s["name"], palette_io.hexes(" ".join(s["colors"]))) for s in secs])
+        elif d.get("palette"):
+            set_sections(st, sort_into_sections(palette_io.hexes(" ".join(d["palette"]))))
+        for s in secs or []:
+            if s["name"] in st.sections:
+                st.sections[s["name"]].sort = bool(s.get("dark_to_light", True))
+        teams = pick(d, "team_colors.teams")
+        if teams:
+            st.teams.clear()
+            for t in teams:
+                item = st.teams.add()
+                item.name = t["name"]
+                fit_teams(st)
+                for p, r in zip(item.picks, t["sections"]):
+                    p.ramp = r
+        for tool, (find, fields) in TOOLS.items():
+            p = find(scene)
+            for key, attr in fields:
+                v = pick(d, f"tools.{tool}.{key}")
+                if v and p.bl_rna.properties[attr].subtype == "DIR_PATH" and folder and not os.path.isabs(v):
+                    v = os.path.normpath(os.path.join(folder, v)) + os.sep
+                assign(p, attr, v)
+        ensure(scene)
+        st.dirty = False
+
+
+def sort_into_sections(colors):
+    out = {n: [] for n in SECTIONS}
+    for c in colors:
+        out[pixels.section_for(c)].append(c)
+    return [(n, sorted(c, key=lambda v: pixels.oklab(v)[0])) for n, c in out.items()]
+
+
+def merge(a, b):
+    """Keep anything in the file that this version doesn't know about."""
+    for k, v in b.items():
+        if isinstance(v, dict) and isinstance(a.get(k), dict) and k not in ("saved_looks",):
+            merge(a[k], v)
+        else:
+            a[k] = v
+    return a
+
+
+def save(scene, path):
+    st = scene.studio_style
+    path = os.path.abspath(bpy.path.abspath(path))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with quiet():
+        st.path = path
+        colors = [(s.name, ramp(s)) for s in st.sections if len(s.colors)]
+        if colors:
+            st.palette_file = st.palette_file or safe(st.game_name).replace(" ", "_") + "_palette.gpl"
+            palette_io.write(os.path.join(os.path.dirname(path), st.palette_file), st.game_name, colors)
+    d = {}
+    if os.path.isfile(path):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                d = json.load(fh)
+        except (ValueError, OSError):
+            d = {}
+    merge(d, to_dict(scene))
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(d, fh, indent=2)
+    os.replace(tmp, path)
+    with quiet():
+        st.dirty = False
+    remember(st.game_name, path)
+
+
+def load(scene, path):
+    path = os.path.abspath(bpy.path.abspath(path))
+    with open(path, encoding="utf-8") as fh:
+        d = json.load(fh)
+    if not isinstance(d, dict) or not ("pixels_per_meter" in d or d.get("format") == "art_style"):
+        raise ValueError("That file is not an art style file")
+    with quiet():
+        scene.studio_style.path = path
+        if "game_name" not in d:
+            d["game_name"] = os.path.basename(os.path.dirname(path)) or "My Game"
+    from_dict(scene, d, os.path.dirname(path))
+    remember(scene.studio_style.game_name, path)
+
+
+# ---------------------------------------------------------------- list of games
+def _games_file():
+    try:
+        folder = bpy.utils.extension_path_user(__package__, create=True)
+    except (ValueError, AttributeError):
+        folder = os.path.join(bpy.utils.user_resource("CONFIG", create=True))
+    return os.path.join(folder, "studio_games.json")
+
+
+def games():
+    global _games
+    if _games is None:
+        try:
+            with open(_games_file(), encoding="utf-8") as fh:
+                _games = json.load(fh)
+        except (OSError, ValueError):
+            _games = []
+    return _games
+
+
+def _store_games():
+    try:
+        with open(_games_file(), "w", encoding="utf-8") as fh:
+            json.dump(_games, fh, indent=2)
+    except OSError as e:
+        print("Studio Tools: could not save the list of games:", e)
+
+
+def remember(name, path):
+    global _games
+    _games = [{"name": name, "path": path}] + [g for g in games() if os.path.normcase(g["path"]) != os.path.normcase(path)]
+    _store_games()
+
+
+def forget(path):
+    global _games
+    _games = [g for g in games() if g["path"] != path]
+    _store_games()
+
+
+CLASSES = (ST_PalColor, ST_PalSection, ST_TeamPick, ST_Team, ST_Look, ST_Style)

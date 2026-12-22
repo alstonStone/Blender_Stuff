@@ -1,0 +1,469 @@
+"""Captures a model without changing it: a temporary copy of the scene gets its own camera, light and settings."""
+import math
+import os
+import re
+import shutil
+import tempfile
+import bpy
+import numpy as np
+from . import exr, pixels
+
+GEO = {"MESH", "CURVE", "CURVES", "SURFACE", "FONT", "META", "VOLUME", "POINTCLOUD", "GREASEPENCIL"}
+SUPER = 4                                                       # samples across one pixel, for the Pixel Art look
+
+
+# ---------------------------------------------------------------- which objects
+def visible_objects(scene, view_layer, collection=None):
+    """Objects that would be rendered, without cameras and lights."""
+    out = []
+
+    def walk(lc):
+        if lc.exclude or lc.collection.hide_render:
+            return
+        for o in lc.collection.objects:
+            if not o.hide_render and o.type not in {"CAMERA", "LIGHT", "LIGHT_PROBE", "SPEAKER"} and o not in out:
+                out.append(o)
+        for c in lc.children:
+            walk(c)
+    walk(view_layer.layer_collection)
+    if collection:
+        keep = set(collection.all_objects)
+        out = [o for o in out if o in keep]
+    return out
+
+
+def root_object(objs):
+    s = set(objs)
+    roots = [o for o in objs if o.parent is None or o.parent not in s]
+    pool = [r for r in roots if r.type == "ARMATURE"] or roots
+    return max(pool, key=lambda r: len(r.children_recursive)) if pool else None
+
+
+# ---------------------------------------------------------------- actions
+def curves(action):
+    for lay in getattr(action, "layers", ()):
+        for strip in lay.strips:
+            for bag in getattr(strip, "channelbags", ()):
+                yield from bag.fcurves
+
+
+def fits(action, objs):
+    """Is this action about one of these objects? Bone names are compared for armatures."""
+    slots = [s for s in action.slots if getattr(s, "target_id_type", "OBJECT") in ("OBJECT", "UNSPECIFIED")]
+    if not slots:
+        return False
+    for o in objs:
+        ad = o.animation_data
+        if ad and (ad.action is action or any(st.action is action for t in ad.nla_tracks for st in t.strips)):
+            return True
+    bones = {m.group(1) for c in curves(action) for m in [re.match(r'pose\.bones\["(.+?)"\]', c.data_path)] if m}
+    if bones:
+        return any(o.type == "ARMATURE" and bones & set(o.data.bones.keys()) for o in objs)
+    names = {o.name for o in objs}
+    return any(s.name_display in names for s in slots)
+
+
+class Actions:
+    """Plays one action at a time, and puts everything back afterwards."""
+    def __init__(self, objs):
+        self.objs = list(objs)
+        for o in objs:                                          # an armature may be hidden, or outside the collection
+            for m in o.modifiers:
+                if m.type == "ARMATURE" and m.object and m.object not in self.objs:
+                    self.objs.append(m.object)
+        self.snap = [(o, o.animation_data.action, self._slot(o), o.animation_data.use_nla) for o in self.objs if o.animation_data]
+        self.made = []
+
+    @staticmethod
+    def _slot(o):
+        s = o.animation_data.action_slot
+        return s.identifier if s else None
+
+    def _set(self, o, action, ident):
+        ad = o.animation_data
+        ad.action = action
+        if action and ident:
+            s = next((s for s in ad.action_suitable_slots if s.identifier == ident), None)
+            if s:
+                ad.action_slot = s
+
+    def restore(self):
+        for o, act, ident, nla in self.snap:
+            try:
+                self._set(o, act, ident)
+                o.animation_data.use_nla = nla
+            except ReferenceError:
+                pass
+        for o in self.made:
+            try:
+                o.animation_data_clear()
+            except ReferenceError:
+                pass
+        self.made = []
+
+    def play(self, action):
+        """Returns False when nothing in the model can play it."""
+        self.restore()
+        if action is None:
+            return True
+        ids = {s.identifier: s for s in action.slots if s.target_id_type in ("OBJECT", "UNSPECIFIED")}
+        owners = {o: "OB" + o.name for o in self.objs if "OB" + o.name in ids}
+        for o, a, ident, _ in self.snap:
+            if a is action:
+                owners.setdefault(o, ident)
+        if not owners:
+            bones = {m.group(1) for c in curves(action) for m in [re.match(r'pose\.bones\["(.+?)"\]', c.data_path)] if m}
+            for o in self.objs:
+                if o.type == "ARMATURE" and (not bones or bones & set(o.data.bones.keys())):
+                    owners[o] = None
+        if not owners and ids:
+            o = root_object(self.objs)
+            owners = {o: None} if o else {}
+        for o, ident in owners.items():
+            if o.animation_data is None:
+                o.animation_data_create()
+                self.made.append(o)
+            o.animation_data.use_nla = False
+            self._set(o, action, ident)
+            if o.animation_data.action_slot is None:
+                fit = list(o.animation_data.action_suitable_slots)
+                if fit:
+                    o.animation_data.action_slot = fit[0]
+        return bool(owners)
+
+
+# ---------------------------------------------------------------- materials
+def material_info(mat):
+    """(base color 0-255, comes from an image or nodes?, glows?)"""
+    if mat is None:
+        return (204, 204, 204), False, False
+    if not getattr(mat, "use_nodes", True) or not mat.node_tree:
+        return tuple(pixels.to_srgb(np.array(mat.diffuse_color[:3])) * 255), False, False
+    out = mat.node_tree.get_output_node("ALL") or mat.node_tree.get_output_node("CYCLES")
+    link = out.inputs["Surface"].links[0] if out and out.inputs["Surface"].is_linked else None
+    if link is None:
+        return (204, 204, 204), False, False
+    n = link.from_node
+    if n.type == "EMISSION":
+        s = n.inputs["Color"]
+        return tuple(pixels.to_srgb(np.array(s.default_value[:3])) * 255), s.is_linked, True
+    if n.type == "BSDF_PRINCIPLED":
+        e, k = n.inputs["Emission Color"], n.inputs["Emission Strength"]
+        if (k.is_linked or k.default_value > 0) and (e.is_linked or max(e.default_value[:3]) > 0):
+            return tuple(np.clip(pixels.to_srgb(np.array(e.default_value[:3])), 0, 1) * 255), e.is_linked, True
+        s = n.inputs["Base Color"]
+        return tuple(pixels.to_srgb(np.array(s.default_value[:3])) * 255), s.is_linked, False
+    s = n.inputs.get("Color")
+    if s and n.type in ("BSDF_DIFFUSE", "BSDF_GLOSSY", "BSDF_METALLIC"):
+        return tuple(pixels.to_srgb(np.array(s.default_value[:3])) * 255), s.is_linked, False
+    return (204, 204, 204), True, False
+
+
+def used_materials(objs):
+    out = []
+
+    def take(o):
+        for s in o.material_slots:
+            if s.material and s.material not in out:
+                out.append(s.material)
+        if o.instance_type == "COLLECTION" and o.instance_collection:
+            for c in o.instance_collection.all_objects:
+                take(c)
+    for o in objs:
+        take(o)
+    return out
+
+
+# ---------------------------------------------------------------- camera
+class View:
+    """The camera for one direction. The camera and lights walk around the model, so the model never moves."""
+    def __init__(self, tilt, square, ppm, angle):
+        self.t, self.a, self.ppm = math.radians(tilt), math.radians(-angle), ppm
+        self.stretch = 1 / math.sin(self.t) if square else 1.0
+        c, s = math.cos(self.a), math.sin(self.a)
+        st, ct = math.sin(self.t), math.cos(self.t)
+        self.right = np.array([c, s, 0.])
+        self.up = np.array([-s * st, c * st, ct])
+        self.forward = np.array([-s * ct, c * ct, -st])
+
+    def project(self, pts):
+        """World offsets from the anchor -> pixels right of and above the anchor."""
+        return pts @ self.right * self.ppm, pts @ self.up * self.ppm * self.stretch
+
+
+def world_points(tmp, objs):
+    """Every vertex of the animated model, including instances."""
+    dg = tmp.view_layers[0].depsgraph
+    dg.update()
+    keep, out = set(objs), []
+    for inst in dg.object_instances:
+        o = inst.object
+        owner = inst.parent.original if inst.is_instance and inst.parent else o.original
+        if owner not in keep or o.type not in GEO or (inst.is_instance and o.original.hide_render):
+            continue
+        m = np.array(inst.matrix_world)
+        if o.type == "VOLUME" or any(md.type == "FLUID" and md.fluid_type == "DOMAIN" for md in o.modifiers):
+            v = np.array(o.bound_box, float)
+        else:
+            try:
+                me = o.to_mesh()
+            except RuntimeError:
+                me = None
+            if me is None or not len(me.vertices):
+                continue
+            v = np.empty(len(me.vertices) * 3, np.float32)
+            me.vertices.foreach_get("co", v)
+            v = v.reshape(-1, 3).astype(float)
+            o.to_mesh_clear()
+        out.append(v @ m[:3, :3].T + m[:3, 3])
+    return np.concatenate(out) if out else np.empty((0, 3))
+
+
+def root_points(tmp, objs, more=()):
+    """Positions that may carry a model's travel: the main object, and bones without a parent."""
+    dg, out = tmp.view_layers[0].depsgraph, []
+    for o in list(objs) + [m for m in more if m not in objs]:
+        if o.type == "ARMATURE":
+            e = o.evaluated_get(dg)
+            out.append(np.array(e.matrix_world.translation))
+            out += [np.array(e.matrix_world @ b.head) for b in e.pose.bones if b.parent is None]
+    root = root_object(objs)
+    if root and root.type != "ARMATURE":
+        out.append(np.array(root.evaluated_get(dg).matrix_world.translation))
+    return out
+
+
+# ---------------------------------------------------------------- the temporary scene
+class Studio:
+    """Use as: with Studio(...) as s: s.shoot(...). Everything it makes is removed at the end."""
+    def __init__(self, scene, view_layer, objs, cfg):
+        self.src, self.layer, self.objs, self.cfg = scene, view_layer, objs, cfg
+
+    def __enter__(self):
+        self.made, self.hidden = [], []
+        self.dir = tempfile.mkdtemp(prefix="studio_tools_")
+        self.frame = (self.src.frame_current, self.src.frame_subframe)
+        try:
+            self._build()
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+        return self
+
+    def _keep(self, block):
+        self.made.append(block)
+        return block
+
+    def _build(self):
+        cfg, smooth = self.cfg, self.cfg["look"]["look_type"] == "SMOOTH"
+        t = self.scene = self.src.copy()
+        t.name = "Studio Tools Capture"
+        for o in t.objects:                                     # hide what isn't part of the model, and all lights
+            if o not in self.objs and not o.hide_render:
+                self.hidden.append(o)
+                o.hide_render = True
+        data = t.view_layers.get(self.layer.name) or t.view_layers[0]
+        for v in list(t.view_layers):
+            if v != data:
+                t.view_layers.remove(v)
+        data.name = "data"
+        # loose objects move into a collection, so a view layer can treat the whole model as one thing
+        loose = self._keep(bpy.data.collections.new("ST Loose"))
+        t.collection.children.link(loose)
+        for o in list(t.collection.objects):
+            loose.objects.link(o)
+            t.collection.objects.unlink(o)
+        for n in ("use_pass_z", "use_pass_normal", "use_pass_diffuse_color", "use_pass_cryptomatte_object", "use_pass_cryptomatte_material"):
+            setattr(data, n, True)
+        data.pass_cryptomatte_depth = 2
+        data.material_override = None
+        data.use = True
+        excluded = {self._path(p) for p in self._walk(data.layer_collection) if p.exclude}
+
+        r = t.render
+        r.use_compositing = r.use_sequencer = r.use_border = r.use_motion_blur = r.use_freestyle = False
+        r.use_single_layer = r.use_multiview = False
+        r.film_transparent = True
+        r.resolution_percentage = 100
+        r.use_file_extension = False
+        r.use_overwrite, r.use_placeholder = True, False
+        r.use_stamp_frame = r.use_stamp_scene = True              # written into the file, and checked after every capture
+        im = r.image_settings
+        im.media_type = "MULTI_LAYER_IMAGE"
+        im.file_format = "OPEN_EXR_MULTILAYER"
+        im.color_depth, im.exr_codec, im.use_exr_interleave = "32", "NONE", True
+        self.super = SUPER
+        # clay light is captured without ambient light, which is added exactly afterwards
+        soft = smooth or cfg["softness"] > 0
+        n = max(4, cfg["samples"] // SUPER ** 2 * 2) if smooth else max(1, cfg["samples"] // 8) if soft else 1
+        if cfg["renderer"] == "CYCLES":
+            r.engine = "CYCLES"
+            c = t.cycles
+            c.samples, c.use_adaptive_sampling, c.use_denoising = n, False, False
+            c.pixel_filter_type, c.filter_width = ("BOX", 1.0) if smooth else ("BOX", .01)
+            c.film_exposure = 1
+            c.seed, c.use_animated_seed = 0, False
+            if not smooth and not cfg["has_volume"]:
+                c.max_bounces = 0
+        else:
+            r.engine = "BLENDER_EEVEE"
+            t.eevee.taa_render_samples = max(n, 1 if smooth else 4)
+            r.filter_size = 1.0 if smooth else .01
+
+        w = self._keep(bpy.data.worlds.new("ST World"))
+        t.world = w
+        if w.node_tree is None:
+            w.use_nodes = True
+        bg = next(n for n in w.node_tree.nodes if n.type == "BACKGROUND")
+        bg.inputs["Color"].default_value = (*cfg["ambient_color"], 1)
+        bg.inputs["Strength"].default_value = cfg["ambient"] if smooth or cfg["has_volume"] else 0
+
+        cam = self._keep(bpy.data.cameras.new("ST Camera"))
+        self.cam = self._keep(bpy.data.objects.new("ST Camera", cam))
+        cam.type, cam.sensor_fit, cam.clip_start, cam.clip_end = "ORTHO", "HORIZONTAL", .01, 10000
+        t.collection.objects.link(self.cam)
+        t.camera = self.cam
+        self.suns = []
+        for name, power, elev, turn, shadow in (("Sun", cfg["sun"], cfg["elevation"], cfg["direction"], True),
+                                                ("Fill", cfg["fill"], 30, cfg["direction"] + 110, False),
+                                                ("Rim", cfg["rim"], 35, 180 + cfg["direction"] * .5, False)):
+            if power <= 0:
+                continue
+            l = self._keep(bpy.data.lights.new("ST " + name, "SUN"))
+            l.energy, l.use_shadow = power, shadow
+            l.angle = math.radians(cfg["softness"]) if shadow else 0
+            l.color = cfg["sun_color"] if shadow else (1, 1, 1)
+            o = self._keep(bpy.data.objects.new("ST " + name, l))
+            t.collection.objects.link(o)
+            self.suns.append((o, math.radians(90 - elev), math.radians(turn)))
+
+        self.clay = None
+        if not smooth or cfg["shadow"]:
+            m = self.clay = self._keep(bpy.data.materials.new("ST Clay"))
+            if m.node_tree is None:
+                m.use_nodes = True
+            nt = m.node_tree
+            nt.nodes.clear()
+            o, d = nt.nodes.new("ShaderNodeOutputMaterial"), nt.nodes.new("ShaderNodeBsdfDiffuse")
+            d.inputs["Color"].default_value = (1, 1, 1, 1)
+            nt.links.new(d.outputs[0], o.inputs["Surface"])
+        if not smooth:
+            v = t.view_layers.new("light")
+            v.material_override = self.clay
+            self._copy_excludes(v, excluded)
+        if cfg["shadow"]:
+            me = self._keep(bpy.data.meshes.new("ST Ground"))
+            me.from_pydata([(-1, -1, 0), (1, -1, 0), (1, 1, 0), (-1, 1, 0)], [], [(0, 1, 2, 3)])
+            self.ground = self._keep(bpy.data.objects.new("ST Ground", me))
+            gc = self._keep(bpy.data.collections.new("ST Ground"))
+            t.collection.children.link(gc)
+            gc.objects.link(self.ground)
+            v = t.view_layers.new("shadow")
+            v.material_override = self.clay
+            self._copy_excludes(v, excluded)
+            for lc in v.layer_collection.children:
+                if lc.collection != gc:
+                    for sub in self._walk(lc):
+                        sub.indirect_only = True
+            for other in t.view_layers:
+                if other != v:
+                    next(c for c in other.layer_collection.children if c.collection == gc).exclude = True
+
+    @staticmethod
+    def _walk(lc):
+        yield lc
+        for c in lc.children:
+            yield from Studio._walk(c)
+
+    @staticmethod
+    def _path(lc):
+        return lc.collection.name
+
+    def _copy_excludes(self, layer, excluded):
+        for lc in self._walk(layer.layer_collection):
+            if lc.collection.name in excluded and lc != layer.layer_collection:
+                lc.exclude = True
+
+    def __exit__(self, *_):
+        for o in self.hidden:
+            try:
+                o.hide_render = False
+            except ReferenceError:
+                pass
+        self.hidden = []
+        if getattr(self, "scene", None):
+            bpy.data.scenes.remove(self.scene)
+            self.scene = None
+        for b in reversed(self.made):
+            try:
+                bpy.data.batch_remove([b])
+            except ReferenceError:
+                pass
+        self.made = []
+        shutil.rmtree(self.dir, ignore_errors=True)
+        try:
+            self.src.frame_set(self.frame[0], subframe=self.frame[1])
+        except ReferenceError:
+            pass
+
+    def go_to(self, frame):
+        self.scene.frame_set(int(frame), subframe=float(frame) - int(frame))
+
+    def shoot(self, view, anchor, box):
+        """box = (left, top, width, height) in pixels, measured from the anchor. Returns the captured data."""
+        left, top, w, h = box
+        s, r, t = self.super, self.scene.render, self.scene
+        cx, cy = (left + w / 2) / view.ppm, (top - h / 2) / view.ppm / view.stretch
+        far = 200 + max(w, h) / view.ppm * 2
+        center = np.asarray(anchor) + view.right * cx + view.up * cy
+        self.cam.location = center - view.forward * far
+        self.cam.rotation_euler = (math.pi / 2 - view.t, 0, view.a)
+        self.cam.data.ortho_scale = w / view.ppm
+        self.cam.data.clip_end = far * 2 + 100
+        for o, tip, turn in self.suns:
+            o.rotation_euler = (tip, 0, view.a + turn)
+        r.resolution_x, r.resolution_y = w * s, h * s
+        r.pixel_aspect_x, r.pixel_aspect_y = view.stretch, 1
+        if self.cfg["shadow"]:
+            self.ground.location = tuple(anchor)
+            self.ground.scale = (far * 4,) * 3
+        path = os.path.join(self.dir, "shot.exr")
+        r.filepath = path
+        # Not render(scene=...): in Blender 5.0 that takes the frame number from the scene you have open.
+        with bpy.context.temp_override(scene=t):
+            bpy.ops.render.render(write_still=True)
+        if not os.path.exists(path):
+            raise RuntimeError("Blender did not write the capture. Is the disk full, or was the render cancelled?")
+        ch, text = exr.read(path)
+        os.remove(path)
+        if text.get("Scene", t.name) != t.name or int(text.get("Frame", t.frame_current)) != t.frame_current:
+            raise RuntimeError(f"Blender rendered the wrong frame ({text.get('Scene')}, {text.get('Frame')}). Please report this")
+        return self._unpack(ch, text)
+
+    def _unpack(self, ch, text):
+        def get(lay, names, ends):
+            for n in names:
+                a = exr.layer(ch, f"{lay}.{n}", ends)
+                if a is not None:
+                    return a
+        comb = get("data", ("Combined",), "RGB")
+        alpha = get("data", ("Combined",), "A")
+        ids = {k: ch[f"data.Crypto{k}00.r"].view("<u4").copy() for k in ("Object", "Material")}
+        light = get("light", ("Combined",), "RGB")
+        out = dict(alpha=alpha, combined=comb, mat=ids["Material"], obj=ids["Object"], light=light if light is not None else np.zeros_like(comb),
+                   base=get("data", ("Diffuse Color", "DiffCol"), "RGB"), normal=get("data", ("Normal",), "XYZ"),
+                   depth=get("data", ("Depth", "Mist"), "Z"))
+        if out["base"] is None:
+            out["base"] = np.full_like(comb, .6)
+        out["names"] = exr.crypto_names(text, "data.CryptoMaterial")
+        sh = get("shadow", ("Combined",), "RGB")
+        if sh is not None:
+            out["shadow"] = sh.mean(-1)
+        return out
+
+
+def view_normals(n, view):
+    """World directions -> right, up and toward the viewer, as Godot expects."""
+    out = np.dstack([n @ view.right, n @ view.up, n @ -view.forward])
+    out[out[..., 2] < 0, 2] *= -1
+    return out

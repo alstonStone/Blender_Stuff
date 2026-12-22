@@ -1,0 +1,13 @@
+schema_version = "1.0.0"
+id = "studio_tools"
+version = "3.0.0"
+name = "Studio Tools"
+tagline = "Turn 3D models into game-ready 2D sprites with one shared style"
+maintainer = "Studio Tools"
+type = "add-on"
+tags = ["Render", "Game Engine"]
+blender_version_min = "5.0.0"
+license = ["SPDX:GPL-3.0-or-later"]
+
+[permissions]
+files = "Save sprite sheets, palettes and style files where you choose"
