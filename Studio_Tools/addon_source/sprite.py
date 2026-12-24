@@ -1,4 +1,4 @@
-"""Sprite Studio: the Sprites tab."""
+"""The Capture tab: what every kind of capture shares, and characters."""
 import datetime
 import json
 import math
@@ -9,7 +9,7 @@ import bpy
 import numpy as np
 from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty,
                        PointerProperty, StringProperty)
-from bpy_extras.io_utils import ImportHelper
+from bpy_extras.io_utils import ExportHelper, ImportHelper
 from . import capture, output, palette_io, pixels, style, ui
 from .style import P
 
@@ -31,9 +31,20 @@ MOTION = [("KEEP", "Keep Movement", "Animations that travel move across the fram
 LOOPS = [("LOOP", "Loop", "Starts over when it ends. A last frame that repeats the first is left out"),
          ("ONCE", "Play Once", "Stops on the last frame. For attacks and deaths"),
          ("PINGPONG", "Back and Forth", "Plays forward, then backward")]
-MODES = [("GAME", "Same as the Look", "Use the color choice from the Style tab")] + style.RECOLORS[:3]
-TEAM = [("0", "Not a Team Part", "This material keeps its color for every team")] + [
-    (str(i), f"Team Color {i}", f"This material changes with team color {i}") for i in range(1, style.MAX_TEAM + 1)]
+MODES = [("GAME", "Same as the Look", "Use the color choice from the Style tab")] + style.RECOLORS[:3] + [
+    ("CUSTOM", "Pick a Color", "Choose one color here. Darker and lighter shades of it are made for you, even without a palette")]
+COLOR_BY = [("MATERIAL", "Material", "List the model's materials. Parts that share a material share a color"),
+            ("OBJECT", "Object", "List the model's objects, so parts can have different colors even with the same material, or none")]
+NTH = ("Main", "Second", "Third", "Fourth", "Fifth", "Sixth", "Seventh", "Eighth")
+TEAM = [("0", "Not a Team Part", "This part keeps its color for every team")] + [
+    (str(i + 1), f"{n} Team Color", ("This part takes each team's main color. Use this for most team parts, such as clothes" if i == 0 else
+                                     f"This part takes each team's {n.lower()} color, such as a trim. Set those colors in the Style tab"))
+    for i, n in enumerate(NTH)]
+KINDS = [("CHARACTER", "Character or Vehicle", "Things that move: people, animals, cars, ships. Directions, animations and team colors"),
+         ("OBJECT", "Object", "Things that stand still: trees, crates, statues. Makes a finished Godot scene with a collision shape for each one"),
+         ("MAP", "Map or Arena", "Large places, captured in small pieces, so the size doesn't matter. Also scrolling layers, and a spin video for social media"),
+         ("ICON", "Icon or UI", "Small square pictures for inventories, shops and menus")]
+PIECE = 512                                                     # largest part rendered at once, in final pixels
 BACKS = [("TRANSPARENT", "Transparent", "Only the model is visible. Use this for almost everything"),
          ("BLACK", "Black", "For glowing effects. In Godot, set the material's Blend Mode to Add"),
          ("BRIGHTNESS", "Brightness as Transparency", "Dark parts become see-through. For fire, magic and other glows")]
@@ -51,6 +62,27 @@ def _asset(self, context):
     pass
 
 
+def _relist(self, context):
+    refresh(context)
+
+
+def _on_team(self, context):
+    make_room(self.id_data)
+    if int(self.team):
+        self.open = True
+
+
+def make_room(scene):
+    """Colors per Character always covers the team colors that parts of this model use."""
+    st = scene.studio_style
+    need = max((int(m.team) for m in scene.studio_sprite.materials), default=0)
+    if need > st.team_slots:
+        st.team_slots = need
+
+
+style.SLOTS.append(make_room)
+
+
 class ST_Anim(bpy.types.PropertyGroup):
     kind: StringProperty(default="ACTION")
     action: PointerProperty(type=bpy.types.Action)
@@ -61,15 +93,21 @@ class ST_Anim(bpy.types.PropertyGroup):
 
 
 class ST_Mat(bpy.types.PropertyGroup):
+    kind: StringProperty(default="MATERIAL")
+    color: FloatVectorProperty(name="Color", subtype="COLOR_GAMMA", size=3, min=0, max=1, default=(.76, .23, .21),
+                               description="The main color of this part. Its shades are made from it")
     mode: EnumProperty(name="Colors", items=MODES, default="GAME", description="How this material gets its colors")
     ramp: StringProperty(name="Section", description="The palette section this material uses. Empty = the section closest to its own color")
     open: BoolProperty(name="More Options", description="Show how this material gets its colors")
     shift: FloatProperty(name="Brightness", default=0, min=-1, max=1,
                          description="Moves this material up or down its ramp. Lower it for dark parts such as eyes, raise it for bright parts")
-    team: EnumProperty(name="Team Color", items=TEAM, default="0", description="Mark this material if its color should change with the team")
+    team: EnumProperty(name="Team Color", items=TEAM, default="0", update=_on_team, description="Mark this part if its color should change with the team")
 
 
 class ST_Sprite(bpy.types.PropertyGroup):
+    kind: EnumProperty(name="Capture", items=KINDS, default="CHARACTER", description="What you are capturing. The settings below change to match")
+    show_team: IntProperty(name="Show Team", default=0, min=0, description="The team shown in the preview")
+
     # saved in the game's style file
     count: P(EnumProperty, "Directions", "How many directions the character can face", items=COUNTS, default="8", update=_stale)
     sides: P(EnumProperty, "Facing", "Which ways the character can face", items=SIDES, default="RIGHT", update=_stale)
@@ -83,7 +121,7 @@ class ST_Sprite(bpy.types.PropertyGroup):
     save_normal: P(BoolProperty, "Normal Maps", "Extra sheets that let torches and spells in Godot light the correct side of the sprite", default=True, update=_stale)
     save_map: P(BoolProperty, "Team Color Maps", "Extra sheets that mark the team parts, so Godot can change team colors while the game runs. Only made when a material is a team part",
                 default=True, update=_stale)
-    save_teams: P(BoolProperty, "Sheet per Team", "Save a finished sheet for every team in the Style tab. Simple, but makes many files", default=False, update=_stale)
+    save_teams: P(BoolProperty, "Sheet per Team", "Save finished sheets for every team you tick, from one render. Each team also gets its own SpriteFrames file", default=False, update=_stale)
     save_shadow: P(BoolProperty, "Ground Shadows", "The model's shadow on the ground, as separate sheets to draw underneath", default=False, update=_stale)
     shadow_strength: P(FloatProperty, "Shadow Strength", "How dark the ground shadow is", default=.4, min=.05, max=1, update=_stale)
     save_frames: P(BoolProperty, "Single Frames", "Also save every frame as its own picture", default=False, update=_stale)
@@ -98,12 +136,13 @@ class ST_Sprite(bpy.types.PropertyGroup):
     imported: PointerProperty(type=bpy.types.Collection)
     animations: CollectionProperty(type=ST_Anim)
     materials: CollectionProperty(type=ST_Mat)
+    color_by: EnumProperty(name="Color By", items=COLOR_BY, default="MATERIAL", description="What gets its own color", update=_relist)
     sprite_name: StringProperty(name="Sprite Name", default="", description="Used for the folder and file names. Empty = the name of the collection or file")
     height: FloatProperty(name="Height", default=0, min=0, max=1000, precision=2,
                           description="0 = use the model's real size. Type a height to capture the model at another size, without changing it")
     offset: FloatVectorProperty(name="Move Anchor", size=3, subtype="TRANSLATION", description="Moves the anchor, in meters: right, back and up as you look at the front")
     background: EnumProperty(name="Background", items=BACKS, default="TRANSPARENT", description="What is behind the model")
-    look: StringProperty(name="Look for This Sprite", description="Empty = the game's look. Pick another look for this sprite only")
+    look: StringProperty(name="Look", description="Empty = the game's look. Pick another look for characters only")
     lock: BoolProperty(name="Lock Frame Size", default=False,
                        description="Never make frames smaller than the largest one so far, so later animations of this character match")
     locked: FloatVectorProperty(size=4)
@@ -140,6 +179,14 @@ def objects(context):
     return capture.visible_objects(context.scene, context.view_layer, p.source)
 
 
+GROUPS = {"CHARACTER": lambda sc: sc.studio_sprite, "OBJECT": lambda sc: sc.studio_object, "MAP": lambda sc: sc.studio_map, "ICON": lambda sc: sc.studio_icon}
+
+
+def options(scene):
+    """The settings of the kind of capture chosen now."""
+    return GROUPS[scene.studio_sprite.kind](scene)
+
+
 def default_name(context):
     p = context.scene.studio_sprite
     if p.sprite_name.strip():
@@ -159,9 +206,11 @@ def refresh(context):
         s, e = a.frame_range
         want.append(("ACTION", a.name, a, round(s), round(e)))
     want.append(("TIMELINE", "Scene Timeline", None, sc.frame_start, sc.frame_end))
+    same = [(i.kind, i.action) for i in p.animations] == [(w[0], w[2]) for w in want]
     old = {(i.kind, i.action.name if i.action else ""): (i.enabled, i.start, i.end, i.loop, i.name) for i in p.animations}
-    p.animations.clear()
-    for kind, name, act, s, e in want:
+    if not same:
+        p.animations.clear()
+    for kind, name, act, s, e in want if not same else ():
         i = p.animations.add()
         i.kind, i.name = kind, name
         i.action = act
@@ -176,15 +225,26 @@ def refresh(context):
             low = name.lower()
             if any(w in low for w in ("attack", "death", "die", "hit", "hurt", "jump", "shoot", "cast", "swing", "slash")):
                 i.loop = "ONCE"
-    keep = {m.name: (m.mode, m.ramp, m.team, m.shift) for m in p.materials}
-    names = [m.name for m in capture.used_materials(objs)]
-    p.materials.clear()
-    for n in names:
-        m = p.materials.add()
-        m.name = n
-        if n in keep:
-            m.mode, m.ramp, m.team, m.shift = keep[n]
+    if p.color_by == "OBJECT":
+        parts = [("OBJECT", o.name) for o in objs if o.type in capture.GEO]
+    else:
+        parts = [("MATERIAL", m.name) for m in capture.used_materials(objs)]
+        parts += [("OBJECT", o.name) for o in objs if capture.bare(o)]
+    if [(m.kind, m.name) for m in p.materials] != parts:
+        keep = {(m.kind, m.name): (m.mode, m.ramp, m.team, m.shift, tuple(m.color)) for m in p.materials}
+        p.materials.clear()
+        for kind, n in parts:
+            m = p.materials.add()
+            m.name, m.kind = n, kind
+            if (kind, n) in keep:
+                m.mode, m.ramp, m.team, m.shift, m.color = keep[kind, n]
+    make_room(sc)
+    for fn in RELIST:
+        fn(context, objs)
     return objs
+
+
+RELIST = []          # lists that other kinds of capture keep up to date
 
 
 def unbaked(scene, objs):
@@ -203,20 +263,23 @@ def unbaked(scene, objs):
 
 
 class Setup:
-    """Everything one capture needs, worked out from the panels."""
-    def __init__(self, context):
+    """Everything one capture needs, worked out from the panels. `objs` limits it to a part of the scene."""
+    def __init__(self, context, objs=None):
         self.context = context
         sc, st, p = context.scene, context.scene.studio_style, context.scene.studio_sprite
         if not st.ready:
-            raise Problem("Start with a game style first, at the top of the tab")
-        self.scene, self.st, self.p = sc, st, p
-        self.objs = refresh(context)
+            raise Problem("Load or create a game style first, at the top of the tab")
+        self.scene, self.st, self.p, self.kind, self.o = sc, st, p, p.kind, options(sc)
+        everything = refresh(context) if objs is None else objs
+        self.objs = everything
+        self.team, self.border = 0, getattr(self.o, "border", 0)
         if not any(o.type in capture.GEO or o.instance_type == "COLLECTION" for o in self.objs):
             raise Problem("Nothing to capture. Open or import a model, and check that it isn't hidden from renders")
-        self.anims = [a for a in p.animations if a.enabled]
-        self.side = st.view == "SIDE"
-        self.look = style.look_values(st, p.look or None)
-        self.look["bands"], self.look["dark"] = int(self.look["bands"]), style.dark(st)
+        self.anims = [a for a in p.animations if a.enabled] if self.kind == "CHARACTER" else []
+        self.side = st.view == "SIDE" and self.kind == "CHARACTER"       # only characters are turned to face right
+        self.look = style.look_values(st, self.o.look or None)
+        self.look["blend"] = int(self.look["bands"]) < 0
+        self.look["bands"], self.look["dark"] = max(int(self.look["bands"]), 0), style.dark(st)
         self.smooth = self.look["look_type"] == "SMOOTH"
         skipped = set(p.skipped.split("\n"))
         self.sections = {n: c for n, c in style.sections_dict(st).items() if n not in skipped}
@@ -229,8 +292,10 @@ class Setup:
             self.look["dark"] = min(self.palette, key=lambda c: pixels.oklab(c)[0])
         else:
             self.look["dark"] = tuple(int(v) for v in pixels.FALLBACK_DARK)
-        n = 1 if self.side else int(p.count)
-        if self.side:
+        n = 1 if self.side else int(getattr(self.o, "count", "1"))
+        if self.kind in ("MAP", "ICON"):
+            self.dirs = [("front", "S", float(self.o.turn))]
+        elif self.side:
             self.dirs = [("right", "E", 90.0)] + ([("left", "W", 270.0)] if p.sides == "BOTH" else [])
         else:
             self.dirs = []
@@ -240,16 +305,23 @@ class Setup:
                 self.dirs.append((name, name, a))
         self.volumes = any(o.type == "VOLUME" or any(m.type == "FLUID" for m in o.modifiers) for o in self.objs)
         elev, turn = style.sun(st)
-        self.shadow = p.save_shadow and not (self.side and style.tilt(st) < 1)
+        self.level = st.view == "SIDE" and style.tilt(st) < 1             # the ground is only a line
+        self.shadow = getattr(self.o, "save_shadow", False) and not self.level
         self.cfg = dict(look=self.look, renderer=st.renderer, samples=st.samples, sun=st.sun_strength, sun_color=tuple(st.sun_color),
                         softness=st.sun_softness, elevation=elev, direction=turn, ambient=st.ambient, ambient_color=tuple(st.ambient_color),
                         fill=st.fill, rim=st.rim, shadow=self.shadow, has_volume=self.volumes)
         if self.look["recolor"] == "ONE_RAMP":
             self.look["dark"] = min(self.look["one_ramp"], key=lambda c: pixels.oklab(c)[0])
-        self.mats = {}
+        self.sources = {}
         for item in p.materials:
-            self.mats[item.name] = self.resolve(item, bpy.data.materials.get(item.name))
-        self.has_team = any(m["team"] for m in self.mats.values())
+            if item.kind == "OBJECT":
+                o = bpy.data.objects.get(item.name)
+                self.sources["object", item.name] = item, next((x.material for x in o.material_slots if x.material), None) if o else None
+            else:
+                self.sources[item.name] = item, bpy.data.materials.get(item.name)
+        self.mats = {k: self.resolve(*v) for k, v in self.sources.items()}
+        mine = {m.name for m in capture.used_materials(self.objs)} | {("object", o.name) for o in self.objs}
+        self.has_team = any(m["team"] for k, m in self.mats.items() if k in mine)
         self.grow = self.look["thickness"] if self.look["outline"] != "NONE" and self.look["outer"] else 0
         self.notes = []
 
@@ -275,17 +347,23 @@ class Setup:
     def resolve(self, item, mat):
         base, textured, glow = capture.material_info(mat)
         mode = item.mode if item and item.mode != "GAME" else self.look["recolor"]
+        own = None
+        if mode == "CUSTOM":                                          # one picked color: build its shades, no palette needed
+            base, textured = style._srgb255(item.color), False
+            own = pixels.suggest_ramp(base, max(self.look["bands"] or 9, 4))
         team = int(item.team) if item else 0
         if team > self.st.team_slots or self.look["recolor"] == "ONE_RAMP" and mode == "ONE_RAMP":
             team = 0
         ramp, shift = None, item.shift if item else 0.0
         if team:
-            pick = self.st.teams[0].picks[team - 1].ramp
+            pick = self.st.teams[min(self.team, len(self.st.teams) - 1)].picks[team - 1].ramp
             ramp = self.sections.get(pick) or style.sections_dict(self.st).get(pick)
         elif mode == "RAMP":
             ramp = self.sections.get(item.ramp) if item else None
             if ramp is None and textured:                             # one ramp would wipe out a painted texture
                 mode = "CLOSEST" if self.palette else "ORIGINAL"
+        if own is not None and not team:
+            ramp = own
         if ramp is None and self.sections and (team or mode == "RAMP"):
             name, where = self.closest_section(base)
             ramp = self.sections[name]
@@ -298,7 +376,12 @@ class Setup:
     def ids(self, names):
         """Material ids in the capture -> how to color them."""
         out = {}
+        if names.get("by object"):
+            for i, n in names["by object"].items():
+                out[i] = self.mats.get(("object", n)) or self.resolve(None, None)
         for i, n in names.items():
+            if i == "by object":
+                continue
             if n in self.mats:
                 out[i] = self.mats[n]
             elif n == "default_surface" or n not in ("default_volume",):
@@ -306,8 +389,10 @@ class Setup:
         return out
 
     # ---- measuring
-    def view(self, angle):
-        return capture.View(style.tilt(self.st), style.square(self.st), self.ppm, angle)
+    def view(self, angle, ppm=None):
+        if self.kind == "ICON":
+            return capture.View(self.o.tilt, False, ppm or self.ppm, angle)
+        return capture.View(style.tilt(self.st), style.square(self.st), ppm or self.ppm, angle)
 
     def prepare(self, studio):
         """Find the anchor, the size and the scale, in the pose shown now."""
@@ -320,7 +405,7 @@ class Setup:
         self.tall = max(high - self.low, 1e-6)
         near = pts[pts[:, 2] < self.low + self.tall * .06]
         mid = (near.min(0) + near.max(0)) / 2
-        kind = self.p.anchor
+        kind = getattr(self.o, "anchor", "WORLD")
         if kind == "WORLD":
             a = np.zeros(3)
         elif kind == "FLOOR":
@@ -329,14 +414,15 @@ class Setup:
             root = capture.root_object(self.objs)
             dg = studio.scene.view_layers[0].depsgraph
             a = np.array(root.evaluated_get(dg).matrix_world.translation)
-        self.anchor = a + np.array(self.p.offset)
+        person = self.kind == "CHARACTER"
+        self.anchor = a + (np.array(self.p.offset) if person else 0)
         self.foot = (near.max(0) - near.min(0)) / 2
-        self.ppm = style.ppm(self.st) * (self.p.height / self.tall if self.p.height > 0 else 1)
+        self.ppm = style.ppm(self.st) * (self.p.height / self.tall if person and self.p.height > 0 else 1)
         off = self.anchor[2] - self.low
-        if abs(off) > self.tall * .08 and not self.volumes:
+        if person and abs(off) > self.tall * .08 and not self.volumes:
             self.notes.append(f"! The anchor is {abs(off):.2f} m {'above' if off > 0 else 'below'} the bottom of the model. "
                               "If the sprite should stand on the ground, set Anchor to Floor Center")
-        if self.p.height == 0 and not .15 <= self.tall <= 60:
+        if person and self.p.height == 0 and not .15 <= self.tall <= 60:
             self.notes.append(f"! The model is {self.tall:.3g} m tall. If that is wrong, type the right Height")
 
     def frames(self, a):
@@ -404,14 +490,14 @@ class Setup:
             self.jobs.append(dict(anim=a, frames=fr, move=move[:len(fr)]))
         if not self.jobs:
             raise Problem("Tick at least one animation to capture")
-        self.box = self.fit(ext, self.grow + self.p.border, True)
+        self.box = self.fit(ext, self.grow + self.border, True)
         self.shadow_box = self.fit(sext, 1 + int(self.cfg["softness"] / 8), False) if self.shadow else None
 
     def fit(self, ext, extra, main):
         """Whole pixels around the model: (left, top, width, height) from the anchor."""
         l, r = math.floor(ext[0] + .02) - extra, math.ceil(ext[1] - .02) + extra
         b, t = math.floor(ext[2] + .02) - extra, math.ceil(ext[3] - .02) + extra
-        p = self.p
+        p, main = self.p, main and self.kind == "CHARACTER"
         if main and p.lock and any(p.locked):
             l, r, b, t = min(l, int(p.locked[0])), max(r, int(p.locked[1])), min(b, int(p.locked[2])), max(t, int(p.locked[3]))
         if main:
@@ -423,12 +509,66 @@ class Setup:
         return l, t, w + w % 2, h + h % 2
 
     # ---- one picture
-    def shade(self, raw, view):
-        ids = self.ids(raw["names"])
+    def parts(self, raw):
+        """Pixels that are colored by object get the object's id instead of a material id."""
+        bare = [i for i, n in raw["names"].items() if n == "default_surface"]
+        m = np.ones(raw["mat"].shape, bool) if self.p.color_by == "OBJECT" else np.isin(raw["mat"], bare)
+        m &= raw["obj"] != 0
+        names = dict(raw["names"])
+        if m.any():
+            raw = {**raw, "mat": np.where(m, raw["obj"], raw["mat"])}
+            here = set(np.unique(raw["obj"][m]).tolist())
+            names["by object"] = {i: n for i, n in raw["objects"].items() if i in here}
+        return raw, names
+
+    def settle(self, raw, view, seen=None):
+        """The slow half: one value per pixel. Doesn't depend on any color choice, so previews can reuse it."""
+        raw, names = self.parts(raw)
+        q = pixels.reduce({k: raw[k] for k in ("alpha", "mat", "obj", "light", "base", "normal", "depth", "combined")}, self.super, seen)
+        q["n"] = capture.view_normals(q["n"], view)
+        if "shadow" in raw:
+            q["shadow"] = pixels._cells(raw["shadow"], self.super).mean(-1)
+        return q, names, {k: raw[k] for k in ("combined", "alpha", "mat", "base")} if self.smooth else None
+
+    def grab(self, studio, view, anchor, box):
+        """Capture an area of any size. Large areas are rendered in pieces, so they can't fill up the memory."""
+        l, t, w, h = box
+        if w <= PIECE and h <= PIECE:
+            return self.settle(studio.shoot(view, anchor, box), view)
+        seen, rows, names = {}, [], {}
+        for y in range(0, h, PIECE):
+            row = []
+            for x in range(0, w, PIECE):
+                part = (l + x, t - y, min(PIECE, w - x), min(PIECE, h - y))
+                q, n, raw = self.settle(studio.shoot(view, anchor, part), view, seen)
+                names = {**names, **n, "by object": {**names.get("by object", {}), **n.get("by object", {})}}
+                row.append((q, raw))
+            rows.append(row)
+
+        def join(i):
+            return {k: np.concatenate([np.concatenate([p[i][k] for p in row], 1) for row in rows], 0) for k in rows[0][0][i]}
+        return join(0), names, join(1) if self.smooth else None
+
+    def check_size(self, w, h, pictures=1, what="One picture", most=1 << 40):
+        """Stop before a render that this computer can't finish."""
+        each = w * h * (900 if self.smooth else 420) + pictures * w * h * 24
+        free = capture.free_memory()
+        if each > free * .75 or max(w, h) > 16384 or w * h > most:
+            gb = max(each / 2 ** 30, .1)
+            raise Problem(f"{what} would be {w:,} x {h:,} pixels" + (f", {pictures} times" if pictures > 1 else "") + f", at {self.ppm:g} pixels per meter. "
+                          + (f"That needs about {gb:.0f} GB of memory, and {free / 2 ** 30:.0f} GB is free. " if each > free * .75 else "That is too much for one picture. ")
+                          + ("For a large place, set Capture to Map or Arena, which renders in small pieces. " if self.kind != "MAP" and max(w, h) > 2000 else "")
+                          + ("Otherwise, use fewer pixels per meter" if self.kind == "OBJECT" else "Otherwise, use fewer pixels per meter, a smaller Height or fewer directions"
+                             if self.kind == "CHARACTER" else "Use fewer pixels per meter"))
+
+    def shade(self, ready, at=None):
+        q, names, raw = ready
+        q = dict(q)
+        if at:
+            q["at"] = at
+        ids = self.ids(names)
         if self.smooth:
             soft = pixels.soft_team(raw, ids, self.super)
-        q = pixels.reduce({k: raw[k] for k in ("alpha", "mat", "obj", "light", "base", "normal", "depth", "combined")}, self.super)
-        q["n"] = capture.view_normals(q["n"], view)
         q["ids"] = ids
         if self.smooth:
             q.update(soft)
@@ -444,7 +584,7 @@ class Setup:
                     k = q["mat"] == i
                     q["x"][k] += (pixels.oklab(pixels.to_srgb(q["base"][k]) * 255)[:, 0] - .6) * .75
             b = self.look["bands"]
-            q["f"] = pixels.shade_index(q, q["x"], b, self.look["dither"], self.look["cleanup"]) if b else None
+            q["f"] = pixels.shade_index(q, q["x"], b, self.look["dither"] * self.look["dither_amount"], self.look["cleanup"]) if b else None
         return q
 
     def color(self, q):
@@ -454,13 +594,12 @@ class Setup:
             got = pixels.compose(q, q["x"], q["tint"], q["f"], q["ids"], self.look, self.palette, self.ppm)
         return (pixels.background(got[0], self.p.background),) + got[1:]
 
-    def shadow_picture(self, raw):
-        s, v = self.super, raw["shadow"]
-        v = pixels._cells(v, s).mean(-1) if s > 1 else v
+    def shadow_picture(self, q):
+        v = q["shadow"]
         d = np.clip(1 - v / max(float(v.max()), 1e-6), 0, 1)
         a = d if self.smooth or self.cfg["softness"] > 0 else (d > .5).astype(float)
         out = np.zeros(d.shape + (4,), np.uint8)
-        out[..., 3] = np.rint(a * self.p.shadow_strength * 255)
+        out[..., 3] = np.rint(a * self.o.shadow_strength * 255)
         return out
 
     def canvas(self):
@@ -477,7 +616,7 @@ class Setup:
         return a[y:y + box[3], x:x + box[2]]
 
 
-def recolor(img, tmap, ramps, smooth, old=None):
+def recolor(img, tmap, ramps, smooth, old=None, blend=False):
     """Swap in another team, using only the finished sheet and its team map. Godot's shader does the same.
     Smooth pictures also need the ramps they were made with, to mix soft edges correctly."""
     out = img.copy()
@@ -495,12 +634,15 @@ def recolor(img, tmap, ramps, smooth, old=None):
             c = np.clip(pixels.to_srgb(c), 0, 1) * 255
         else:
             r = np.asarray(r, float)
-            c = r[np.rint(s * (len(r) - 1)).astype(int)]
+            c = pixels.blended(r, s * (len(r) - 1)) if blend else r[np.rint(s * (len(r) - 1)).astype(int)]
         out[..., :3][m] = np.rint(c)
     return out
 
 
 # ---------------------------------------------------------------- jobs: generators that yield (part done, text)
+JOBS = {}           # kind -> dict(check, render, take, files, label)
+
+
 def job_check(context):
     S = Setup(context)
     if not S.anims:
@@ -514,6 +656,7 @@ def job_check(context):
                 yield min(.95, i / 60), t
     finally:
         swap.restore()
+    S.check_size(*S.box[2:], max(len(j["frames"]) for j in S.jobs) * len(S.dirs), "One frame")
     report(S)
 
 
@@ -544,11 +687,16 @@ def clock(s):
     return f"{s:.0f} seconds" if s < 90 else f"{s / 60:.0f} minutes" if s < 5400 else f"{s / 3600:.1f} hours"
 
 
-def job_preview(context):
-    S = Setup(context)
+def one_shot(S, studio, view, anchor, box, label=""):
+    """A captured picture that can be painted again and again."""
+    S.check_size(*box[2:], what="The preview", most=2048 * 2048)
+    return dict(ready=S.grab(studio, view, anchor, box), view=view, box=box, ppm=view.ppm, super=studio.super, label=label)
+
+
+def take(context, S):
+    """Capture the current frame in the chosen direction."""
     p, sc = S.p, S.scene
     d = S.dirs[min(p.view_dir, len(S.dirs)) - 1]
-    S.dirs = [d]
     acts = [a for a in S.anims if a.kind == "ACTION"]
     playing = {o.animation_data.action for o in S.objs if o.animation_data and o.animation_data.action}
     a = next((a for a in acts if a.action in playing), acts[0] if acts else None)
@@ -556,39 +704,73 @@ def job_preview(context):
     if a and not a.start <= f <= a.end:
         f = int(a.start)
     swap = capture.Actions(S.objs)
-    yield .1, "Rendering the preview"
+    S.cfg["shadow"] = False
     try:
         with capture.Studio(sc, context.view_layer, S.objs, S.cfg) as studio:
             S.super = studio.super
             S.prepare(studio)
-            swap.play(a.action if a else None)
+            if a and a.action not in playing:
+                swap.play(a.action)
             studio.go_to(f)
             v = S.view(d[2])
             x, y = v.project(capture.world_points(studio.scene, S.objs) - S.anchor)
-            S.shadow_box = None
-            S.box = S.fit(np.array([x.min(), x.max(), y.min(), y.max()]), S.grow + p.border, False)
-            t = time.time()
-            raw = studio.shoot(v, S.anchor, S.box)
-            img = S.color(S.shade(raw, v))[0]
-            p.seconds = time.time() - t
+            box = S.fit(np.array([x.min(), x.max(), y.min(), y.max()]), S.grow + S.border, False)
+            part = one_shot(S, studio, v, S.anchor, box)
     finally:
-        swap.restore()
-    show(context, img)
-    S.notes.insert(0, f"Preview: {a.name if a else 'Static Pose'}, frame {f}, direction {d[0]}, {S.box[2]} x {S.box[3]} pixels")
-    p.info = "\n".join(S.notes)
+        if a and a.action not in playing:
+            swap.restore()
+    title = a.name if a else "Static Pose"
+    return dict(parts=[part], notes=list(S.notes), name=f"{title}_{d[0]}_{f:03d}", pictures=1,
+                label=f"{title}, frame {f}, direction {d[0]}, {box[2]} x {box[3]} pixels")
+
+
+def shoot_preview(context, S):
+    """The preview for the kind of capture chosen now."""
+    t = time.time()
+    shot = JOBS[S.kind]["take"](context, S)
+    shot["seconds"] = (time.time() - t) / shot["pictures"]
+    return shot
+
+
+def paint(S, shot):
+    """Color a capture with the settings chosen now. Returns one or more pictures."""
+    out = []
+    S.team = 0 if S.kind == "MAP" else min(S.p.show_team, len(S.st.teams) - 1)
+    S.mats = {k: S.resolve(*S.sources[k]) for k in S.mats}
+    for part in shot["parts"]:
+        S.super, S.ppm = part["super"], part["ppm"]
+        out.append((S.color(S.shade(part["ready"], (-part["box"][1] % 4, part["box"][0] % 4) if S.kind == "MAP" else None))[0], part["label"]))
+    return out
+
+
+def job_preview(context):
+    S = Setup(context)
+    yield .1, "Rendering the preview"
+    shot = shoot_preview(context, S)
+    if S.kind == "CHARACTER":
+        S.p.seconds = shot["seconds"]
+    show(context, paint(S, shot), shot["name"])
+    S.p.info = "\n".join(["Preview: " + shot["label"]] + shot["notes"])
 
 
 PREVIEW = "Studio Tools Preview"
 
 
-def show(context, img):
-    """Puts a picture in the panel, and in an image you can open in the Image Editor."""
+_last = {}          # the pictures shown now, exactly as they would be in a file
+
+
+def show(context, pictures, name=""):
+    """Puts pictures in the panel, and the last one in an image you can open in the Image Editor. pictures: [(RGBA, label)]"""
+    _last.update(img=pictures[-1][0], name=name, all=pictures)
     p = context.scene.studio_sprite
-    if p.shown:
-        ui.drop_icon(p.shown)
-    p.shown = f"preview{time.time()}"
+    for key in p.shown.split("|"):
+        ui.drop_icon(key)
+    now = time.time()
+    p.shown = "|".join(f"preview{now}_{i}" for i in range(len(pictures)))
     if not bpy.app.background:
-        ui.icon(p.shown, lambda: img, 384)
+        for key, (img, _) in zip(p.shown.split("|"), pictures):
+            ui.icon(key, lambda img=img: img, 384)
+    img = pictures[-1][0]
     h, w = img.shape[:2]
     old = bpy.data.images.get(PREVIEW)
     if old and tuple(old.size) != (w, h):
@@ -599,15 +781,47 @@ def show(context, img):
     im.update()
 
 
-def base_folder(context):
-    p, st = context.scene.studio_sprite, context.scene.studio_style
-    if p.folder.startswith("//") and not bpy.data.filepath:
+def root_folder(context):
+    """The folder in Save To, as a full path."""
+    o, st = options(context.scene), context.scene.studio_style
+    if o.folder.startswith("//") and not bpy.data.filepath:
         if not st.path:
             raise Problem("Save your Blender file, or choose a full folder in Save To")
-        root = os.path.join(os.path.dirname(st.path), p.folder[2:])
+        root = os.path.join(os.path.dirname(st.path), o.folder[2:])
     else:
-        root = bpy.path.abspath(p.folder)
-    return os.path.join(os.path.normpath(root), default_name(context))
+        root = bpy.path.abspath(o.folder)
+    return os.path.normpath(root)
+
+
+def base_folder(context):
+    return os.path.join(root_folder(context), default_name(context))
+
+
+def godot_folder(S, base, name=""):
+    """Where this folder is inside the Godot project. Adds a note when it isn't in one."""
+    root = output.godot_root(base)
+    if root:
+        rel = os.path.relpath(base, root).replace("\\", "/")
+        return "res://" + ("" if rel == "." else rel)
+    res = S.o.res_folder.rstrip("/") + ("/" + name if name else "")
+    S.notes.append(f"! These files aren't inside a Godot project. Copy the finished folder into {S.o.res_folder} so Godot finds the pictures")
+    return res
+
+
+def team_ramps(st, team):
+    secs = style.sections_dict(st)
+    return {i + 1: secs.get(q.ramp) for i, q in enumerate(team.picks[:st.team_slots])}
+
+
+def teams_to_save(S):
+    """[(name, ramps)] of every ticked team, or nothing when there are no team parts."""
+    if not S.has_team or not getattr(S.o, "save_teams", False):
+        return []
+    return [(t.name, team_ramps(S.st, t)) for t in S.st.teams if t.use]
+
+
+def in_team(S, img, tmap, ramps):
+    return recolor(img, tmap, ramps, S.smooth, team_ramps(S.st, S.st.teams[0]), S.look["blend"])
 
 
 def job_render(context):
@@ -621,8 +835,8 @@ def job_render(context):
     started, files, meta, godot, clipped = time.time(), [], {}, [], False
     used = set()
 
-    def save(rel, a):
-        output.png(os.path.join(base, rel), a)
+    def save(rel, a, about=None):
+        output.png(os.path.join(base, rel), a, about)
         files.append(rel)
     try:
         with capture.Studio(S.scene, context.view_layer, S.objs, S.cfg) as studio:
@@ -631,54 +845,64 @@ def job_render(context):
             for t in S.measure(studio, swap, S.anims):
                 yield 0, t
             limit, (w, h) = int(st.max_size), S.box[2:]
+            total, done = sum(len(j["frames"]) for j in S.jobs) * len(S.dirs), 0
+            S.check_size(w, h, max(len(j["frames"]) for j in S.jobs) * len(S.dirs), "One frame")
             for j in S.jobs:                                      # find size problems before the long part
                 j["pages"] = output.layout(len(S.dirs), len(j["frames"]), w, h, limit)
                 if S.shadow:
                     j["spages"] = output.layout(len(S.dirs), len(j["frames"]), *S.shadow_box[2:], limit)
-            total, done = sum(len(j["frames"]) for j in S.jobs) * len(S.dirs), 0
             views, canvas = [S.view(d[2]) for d in S.dirs], S.canvas()
             for j in S.jobs:
                 a, nf = j["anim"], len(j["frames"])
                 swap.play(a.action if a.kind == "ACTION" else None)
-                got = [[None] * nf for _ in S.dirs]
-                shadows = [[None] * nf for _ in S.dirs]
+                cells, normals, maps, shadows = ([[None] * nf for _ in S.dirs] for _ in range(4))
+                calm = nf > 3 and not S.smooth and S.look["bands"] and S.look["cleanup"] and not S.look["dither"]
+                wait = [[] for _ in S.dirs]                       # the last frames of each direction, to remove one-frame blinks
+
+                def finish(k, i, q):
+                    cells[k][i], normals[k][i], maps[k][i] = (S.crop(x, canvas, S.box).copy() for x in S.color(q))
                 for i, f in enumerate(j["frames"]):
                     studio.go_to(f)
                     for k, v in enumerate(views):
-                        raw = studio.shoot(v, S.anchor + j["move"][i], canvas)
+                        ready = S.grab(studio, v, S.anchor + j["move"][i], canvas)
                         if S.shadow:
-                            shadows[k][i] = S.crop(S.shadow_picture(raw), canvas, S.shadow_box)
-                        q = S.shade(raw, v)
+                            shadows[k][i] = S.crop(S.shadow_picture(ready[0]), canvas, S.shadow_box)
+                        q = S.shade(ready)
                         e = q["a"]
                         clipped |= bool(S.grow and (e[0].any() or e[-1].any() or e[:, 0].any() or e[:, -1].any()))
-                        got[k][i] = q
+                        if calm:
+                            row = wait[k]
+                            row.append(q)
+                            if len(row) == 3:
+                                finish(k, i - 1, dict(row[1], f=pixels.steady(*(r["f"] for r in row), *(r["mat"] for r in row))))
+                                row.pop(0)
+                            if i in (0, nf - 1):
+                                finish(k, i, q)
+                        else:
+                            finish(k, i, q)
                         done += 1
                         yield done / total, f"{a.name}: picture {done} of {total}, about {clock((time.time() - started) / done * (total - done))} left"
                 fname = style.safe(f"{name}_{a.name}").replace(" ", "_")
                 while fname.lower() in used:
                     fname += "_2"
                 used.add(fname.lower())
-                cells, normals, maps = ([[None] * nf for _ in S.dirs] for _ in range(3))
-                for k in range(len(S.dirs)):
-                    row = got[k]
-                    if not S.smooth and S.look["bands"] and S.look["cleanup"]:
-                        for q, f in zip(row, pixels.steady([q["f"] for q in row], [q["part"] * 0 + q["mat"].astype(np.int64) for q in row])):
-                            q["f"] = f
-                    for i, q in enumerate(row):
-                        cells[k][i], normals[k][i], maps[k][i] = (S.crop(x, canvas, S.box) for x in S.color(q))
-                        row[i] = None
-                    yield done / total, f"{a.name}: drawing pixels"
+                fps = S.scene.render.fps / S.scene.render.fps_base / p.step
+                yield done / total, f"{a.name}: saving"
 
                 def sheets(kind, data, pages, fw, fh):
                     names = []
                     for n, g in enumerate(pages):
                         rel = f"{fname}{kind}_sheet{'_' + str(n + 1) if len(pages) > 1 else ''}.png"
-                        save(rel, output.build(g, data, nf, fw, fh))
+                        first, last = g["first"], g["first"] + g["count"]
+                        save(rel, output.build(g, data, nf, fw, fh), output.about(nf, S.dirs[first:last], fw, fh, fps, a.loop, g["columns"]))
                         names.append(rel)
                     return names
                 pages = j["pages"]
-                names = sheets("", cells, pages, w, h)
-                fps = S.scene.render.fps / S.scene.render.fps_base / p.step
+                teams, by_team = teams_to_save(S), {}
+                for t, ramps in teams:
+                    swapped = [[in_team(S, c, tm, ramps) for c, tm in zip(cr, mr)] for cr, mr in zip(cells, maps)]
+                    by_team[t] = sheets("_" + style.safe(t).replace(" ", "_"), swapped, pages, w, h)
+                names = by_team[teams[0][0]] if teams else sheets("", cells, pages, w, h)
                 g = pages[0]
                 m = meta[a.name] = {
                     "sheet": names[0], "frames": nf, "hframes": g["columns"], "vframes": g["rows"], "columns": g["columns"], "rows": g["rows"],
@@ -690,14 +914,8 @@ def job_render(context):
                     m["normal_sheets"] = sheets("_normal", normals, pages, w, h)
                 if S.has_team and p.save_map:
                     m["team_map_sheets"] = sheets("_teammap", maps, pages, w, h)
-                if S.has_team and p.save_teams:
-                    secs = style.sections_dict(st)
-                    m["team_sheets"] = {}
-                    first = {i + 1: secs.get(q.ramp) for i, q in enumerate(st.teams[0].picks[:st.team_slots])}
-                    for t in st.teams:
-                        ramps = {i + 1: secs.get(q.ramp) for i, q in enumerate(t.picks[:st.team_slots])}
-                        swapped = [[pixels.background(recolor(c, tm, ramps, S.smooth, first), "TRANSPARENT") for c, tm in zip(cr, mr)] for cr, mr in zip(cells, maps)]
-                        m["team_sheets"][t.name] = sheets("_" + style.safe(t.name).replace(" ", "_"), swapped, pages, w, h)
+                if by_team:
+                    m["team_sheets"] = by_team
                 if S.shadow:
                     sp = j["spages"]
                     m["shadow_sheets"] = sheets("_shadow", shadows, sp, *S.shadow_box[2:])
@@ -714,8 +932,8 @@ def job_render(context):
                     if a.loop == "PINGPONG":
                         big += big[-2:0:-1]
                     output.gif(os.path.join(base, fname + "_preview.gif"), big, fps)
-                godot.append((a.name, nf, fps, a.loop, list(zip(names, pages))))
-                show(context, cells[0][0])
+                godot.append((a.name, nf, fps, a.loop, pages, names, by_team))
+                show(context, [(cells[0][0], "")], f"{a.name}_{S.dirs[0][0]}_{int(j['frames'][0]):03d}")
     finally:
         swap.restore()
     if p.lock:
@@ -733,9 +951,9 @@ def write_data(S, name, base, meta, godot, files):
     l, t, w, h = S.box
     tilt = style.tilt(st)
     ground = 1.0 if style.square(st) else math.sin(math.radians(tilt))
-    data = {"format": "studio_sprite", "version": 1, "tool": "Sprite Studio 3.0", "name": name, "view": st.view.lower(),
+    data = {"format": "studio_sprite", "version": 1, "tool": "Studio Tools 3.2", "name": name, "view": st.view.lower(),
             "pixels_per_meter": round(S.ppm if p.height == 0 else style.ppm(st), 4), "camera_tilt_degrees": round(tilt, 3), "floor_shape": st.floor_shape,
-            "look": p.look or st.look_name, "directions": len(S.dirs), "directions_row_order": [d[1] for d in S.dirs], "direction_names": [d[0] for d in S.dirs],
+            "look": S.o.look or st.look_name, "blended_shades": bool(S.look["blend"] and not S.smooth), "directions": len(S.dirs), "directions_row_order": [d[1] for d in S.dirs], "direction_names": [d[0] for d in S.dirs],
             "direction_angles_degrees": [d[2] for d in S.dirs], "ground_scale_y": round(ground, 6), "frame_width": w, "frame_height": h,
             "offset": [l + w / 2, -(t - h / 2)], "anchor_pixel": [-l, t], "pin_pixel_is_frame_center": [l + w / 2, t - h / 2] == [0, 0],
             "foot_collider": {"radius_x": round(max(float(S.foot[0]), float(S.foot[1])) * S.ppm, 2),
@@ -749,12 +967,15 @@ def write_data(S, name, base, meta, godot, files):
         data["team_colors"] = {"per_character": st.team_slots, "map": "red = team color number, green = shade from dark (0) to light (255), blue = how much of the pixel is team color",
                                "teams": {q.name: [[palette_io.to_hex(c) for c in secs.get(x.ramp, [])] for x in q.picks[:st.team_slots]] for q in st.teams}}
     if p.save_tres:
-        root = output.godot_root(base)
-        res = "res://" + os.path.relpath(base, root).replace("\\", "/") if root else p.res_folder.rstrip("/") + "/" + name
-        data["spriteframes"] = f"{name}_frames.tres"
-        output.tres(os.path.join(base, data["spriteframes"]), res, godot, [d[0] for d in S.dirs], w, h, len(S.dirs) == 1 and not S.side)
-        if not root:
-            S.notes.append(f"! These files aren't inside a Godot project. Copy this folder to {res} so the .tres finds its pictures")
+        res = godot_folder(S, base, name)
+        teams = list(godot[0][6])
+        for t in teams or [None]:
+            file = f"{name}_{style.safe(t).replace(' ', '_')}_frames.tres" if t else f"{name}_frames.tres"
+            anims = [(n, nf, fps, loop, list(zip(by[t] if t else names, pages))) for n, nf, fps, loop, pages, names, by in godot]
+            output.tres(os.path.join(base, file), res, anims, [d[0] for d in S.dirs], w, h, len(S.dirs) == 1 and not S.side)
+            if t:
+                data.setdefault("team_spriteframes", {})[t] = file
+            data.setdefault("spriteframes", file)
     if S.box and any(data["offset"]):
         S.notes.append(f"In Godot, set the sprite's Offset to x {data['offset'][0]:g}, y {data['offset'][1]:g}")
     data["files"] = {f: output.digest(os.path.join(base, f)) for f in files}
@@ -803,7 +1024,8 @@ class Job:
         if event.type == "ESC":
             self._gen.close()
             self.finish(context)
-            p.info = "Stopped. Nothing in your scene was changed"
+            half = p.kind == "MAP" and options(context.scene).make == "GAME"
+            p.info = "Stopped. Nothing in your scene was changed" + ("\nPress Render Map again to carry on where it stopped" if half else "")
             return {"CANCELLED"}
         if event.type != "TIMER":
             return {"RUNNING_MODAL"}
@@ -853,14 +1075,35 @@ class ST_OT_sprite_import(bpy.types.Operator, ImportHelper):
         return {"FINISHED"}
 
 
-KINDS = ("materials", "meshes", "armatures", "curves", "lights", "cameras", "node_groups", "images")
+class ST_OT_sprite_clear(bpy.types.Operator):
+    """Remove the model you brought in with Import a Model. Your settings stay, so the file is ready for the next one"""
+    bl_idname, bl_label = "studio.sprite_clear", "Remove Model"
+    bl_options = {"UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        if context.scene.studio_sprite.imported is None:
+            cls.poll_message_set("There is no imported model. Models you made in this file are never removed")
+            return False
+        return True
+
+    def execute(self, context):
+        remove_model(context)
+        p = context.scene.studio_sprite
+        p.source, p.sprite_name, p.info = None, "", ""
+        for key in p.shown.split("|"):
+            ui.drop_icon(key)
+        p.shown = ""
+        refresh(context)
+        self.report({"INFO"}, "Removed the imported model")
+        return {"FINISHED"}
 
 
-def import_model(context, path):
-    sc, p = context.scene, context.scene.studio_sprite
-    with bpy.data.libraries.load(path, link=False) as (src, _):
-        if not src.scenes:
-            raise Problem("that file has no scene")
+DATA = ("materials", "meshes", "armatures", "curves", "lights", "cameras", "node_groups", "images")
+
+
+def remove_model(context):
+    p = context.scene.studio_sprite
     if p.imported:
         for o in list(p.imported.all_objects):
             bpy.data.objects.remove(o)
@@ -868,11 +1111,20 @@ def import_model(context, path):
             bpy.data.collections.remove(c)
         for a in [a for a in bpy.data.actions if a.get("studio_import")]:
             bpy.data.actions.remove(a)
-        for kind in KINDS:                                            # what only the old import used, so names don't become "Walk.001"
+        for kind in DATA:                                             # what only the old import used, so names don't become "Walk.001"
             data = getattr(bpy.data, kind)
             for x in [x for x in data if x.get("studio_import") and x.users == 0]:
                 data.remove(x)
-    before = {kind: set(getattr(bpy.data, kind)) for kind in KINDS + ("actions",)}
+    p.imported = None
+
+
+def import_model(context, path):
+    sc, p = context.scene, context.scene.studio_sprite
+    with bpy.data.libraries.load(path, link=False) as (src, _):
+        if not src.scenes:
+            raise Problem("that file has no scene")
+    remove_model(context)
+    before = {kind: set(getattr(bpy.data, kind)) for kind in DATA + ("actions",)}
     with bpy.data.libraries.load(path, link=False) as (src, dst):
         dst.scenes, dst.actions = src.scenes[:1], list(src.actions)
     loaded = dst.scenes[0]
@@ -916,15 +1168,15 @@ class ST_OT_sprite_select(bpy.types.Operator):
 
 
 class ST_OT_sprite_check(Job, bpy.types.Operator):
-    """Measure every frame, show the sheet sizes, and point out problems. Nothing is saved"""
+    """Measure everything, show the sizes and point out problems. Nothing is saved"""
     bl_idname, bl_label = "studio.sprite_check", "Check"
 
     def begin(self, context):
-        return job_check(context)
+        return JOBS[context.scene.studio_sprite.kind]["check"](context)
 
 
 class ST_OT_sprite_preview(Job, bpy.types.Operator):
-    """Render the current frame as a sprite and show it here. Nothing is saved"""
+    """Render a preview and show it here. Nothing is saved"""
     bl_idname, bl_label = "studio.sprite_preview", "Preview"
 
     def begin(self, context):
@@ -932,21 +1184,21 @@ class ST_OT_sprite_preview(Job, bpy.types.Operator):
 
 
 class ST_OT_sprite_render(Job, bpy.types.Operator):
-    """Render every ticked animation and save the sheets. Press Esc to stop"""
-    bl_idname, bl_label = "studio.sprite_render", "Render Sprite Sheets"
+    """Render everything that is ticked and save the files. Press Esc to stop"""
+    bl_idname, bl_label = "studio.sprite_render", "Render"
     replace: BoolProperty(options={"HIDDEN", "SKIP_SAVE"})
 
     def edited(self, context):
+        """[(folder, file)] of finished files that were changed by hand."""
         try:
-            base = base_folder(context)
-        except Problem:
-            return None, []
-        return base, output.old_files(os.path.join(base, f"{default_name(context)}_sprite_data.json"))
+            return [(os.path.dirname(f), n) for f in JOBS[context.scene.studio_sprite.kind]["files"](context) for n in output.old_files(f)]
+        except (Problem, OSError):
+            return []
 
     def invoke(self, context, event):
-        self.names = self.edited(context)[1]
+        self.names = [n for _, n in self.edited(context)]
         if self.names:
-            return context.window_manager.invoke_props_dialog(self, width=420, title="You edited some of these sheets", confirm_text="Back Up and Render")
+            return context.window_manager.invoke_props_dialog(self, width=420, title="You edited some of these files", confirm_text="Back Up and Render")
         return self.execute(context)
 
     def draw(self, context):
@@ -960,15 +1212,46 @@ class ST_OT_sprite_render(Job, bpy.types.Operator):
         L.label(text="to a folder named 'my_edits' first.")
 
     def begin(self, context):
-        base, names = self.edited(context)
-        if names:
-            keep = os.path.join(base, "my_edits", datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S"))
+        now = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        for base, n in self.edited(context):
+            keep = os.path.join(base, "my_edits", now)
             os.makedirs(keep, exist_ok=True)
-            ignore = os.path.join(base, "my_edits", ".gdignore")          # Godot should not import the backups
-            open(ignore, "a").close()
-            for n in names:
-                shutil.copy2(os.path.join(base, n), os.path.join(keep, n))
-        return job_render(context)
+            open(os.path.join(base, "my_edits", ".gdignore"), "a").close()   # Godot should not import the backups
+            shutil.copy2(os.path.join(base, n), os.path.join(keep, n))
+        return JOBS[context.scene.studio_sprite.kind]["render"](context)
+
+
+class ST_OT_frame_save(bpy.types.Operator, ExportHelper):
+    """Save the preview picture as a single PNG, at its real pixel size and with its background see-through"""
+    bl_idname, bl_label = "studio.frame_save", "Save This Frame"
+    filename_ext = ".png"
+    filter_glob: StringProperty(default="*.png", options={"HIDDEN"})
+
+    @classmethod
+    def poll(cls, context):
+        return "img" in _last and bool(context.scene.studio_sprite.shown)
+
+    def invoke(self, context, event):
+        self.img = _last["img"]                                       # keep what was shown when the button was pressed
+        name = style.safe(f"{default_name(context)}_{_last['name']}").replace(" ", "_") + ".png"
+        try:
+            folder = root_folder(context)
+            while not os.path.isdir(folder) and os.path.dirname(folder) != folder:
+                folder = os.path.dirname(folder)
+        except Problem:
+            folder = os.path.expanduser("~")
+        self.filepath = os.path.join(folder, name)
+        return super().invoke(context, event)
+
+    def execute(self, context):
+        img = getattr(self, "img", _last["img"])
+        try:
+            output.png(bpy.path.abspath(self.filepath), img)
+        except OSError as e:
+            self.report({"ERROR"}, f"Could not save the picture: {e}")
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"Saved {os.path.basename(self.filepath)}, {img.shape[1]} x {img.shape[0]} pixels")
+        return {"FINISHED"}
 
 
 class ST_OT_sprite_unlock(bpy.types.Operator):
@@ -981,12 +1264,13 @@ class ST_OT_sprite_unlock(bpy.types.Operator):
 
 
 class ST_OT_sprite_folder(bpy.types.Operator):
-    """Open the folder with the finished sprites"""
+    """Open the folder with the finished files"""
     bl_idname, bl_label = "studio.sprite_folder", "Open Folder"
 
     def execute(self, context):
         try:
             base = base_folder(context)
+            base = base if os.path.isdir(base) else root_folder(context)
         except Problem as e:
             self.report({"ERROR"}, str(e))
             return {"CANCELLED"}
@@ -997,18 +1281,18 @@ class ST_OT_sprite_folder(bpy.types.Operator):
 
 
 class ST_OT_sprite_look(bpy.types.Operator):
-    """Use this look for this sprite only"""
-    bl_idname, bl_label = "studio.sprite_look", "Look for This Sprite"
+    """Use this look for this kind of capture only"""
+    bl_idname, bl_label = "studio.sprite_look", "Look"
     look: StringProperty()
 
     def execute(self, context):
-        context.scene.studio_sprite.look = self.look
+        options(context.scene).look = self.look
         return {"FINISHED"}
 
 
 class ST_MT_sprite_looks(bpy.types.Menu):
-    bl_label = "Look for This Sprite"
-    bl_description = "Use the game's look, or pick a different one for this sprite only"
+    bl_label = "Look"
+    bl_description = "Use the game's look, or pick a different one for this kind of capture only"
 
     def draw(self, context):
         self.layout.operator("studio.sprite_look", text="Same as the Game").look = ""
@@ -1018,7 +1302,7 @@ class ST_MT_sprite_looks(bpy.types.Menu):
 
 
 class ST_OT_section_use(bpy.types.Operator):
-    """Allow or skip this palette section for this sprite. Highlighted = allowed"""
+    """Allow or skip this palette section for this model. Highlighted = allowed"""
     bl_idname, bl_label = "studio.section_use", "Use Section"
     section: StringProperty()
 
@@ -1030,164 +1314,31 @@ class ST_OT_section_use(bpy.types.Operator):
         return {"FINISHED"}
 
 
-# ---------------------------------------------------------------- panels
-class _Sprites:
-    bl_space_type, bl_region_type, bl_category = "VIEW_3D", "UI", "Sprites"
+class ST_OT_show_team(bpy.types.Operator):
+    """Show this team in the preview. Every ticked team is saved when you render, whichever one is shown"""
+    bl_idname, bl_label = "studio.show_team", "Show Team"
+    index: IntProperty()
+
+    def execute(self, context):
+        context.scene.studio_sprite.show_team = self.index
+        return {"FINISHED"}
 
 
-class ST_PT_sprite(_Sprites, bpy.types.Panel):
-    bl_label, bl_idname = "Sprite Studio", "ST_PT_sprite"
-
-    def draw(self, context):
-        L, st, p = self.layout, context.scene.studio_style, context.scene.studio_sprite
-        if not ui.game_box(L, context):
-            return
-        c = L.column(align=True)
-        for t, i in zip(ui.summary(st), ("VIEW_CAMERA", "TEXTURE", "SHADING_RENDERED")):
-            c.label(text=t, icon=i)
-        b = L.box()
-        b.label(text="Saved with the game", icon="FILE_TICK")
-        b.use_property_split, b.use_property_decorate = True, False
-        b.prop(p, "sides" if st.view == "SIDE" else "count")
-        for k in ("frame_mode", "border", "anchor", "motion", "step"):
-            b.prop(p, k)
-
-
-class _Part(_Sprites):
-    bl_parent_id = "ST_PT_sprite"
-
-    @classmethod
-    def poll(cls, context):
-        return context.scene.studio_style.ready
-
-
-class ST_PT_sprite_model(_Part, bpy.types.Panel):
-    bl_label = "1. Model"
+class ST_MT_show_team(bpy.types.Menu):
+    bl_label = "Show Team"
+    bl_description = "Pick the team shown in the preview"
 
     def draw(self, context):
-        L, p = self.layout, context.scene.studio_sprite
-        L.use_property_split, L.use_property_decorate = True, False
-        L.prop(p, "source")
-        c = L.column(align=True)
-        c.operator("studio.sprite_refresh", icon="FILE_REFRESH")
-        c.operator("studio.sprite_import", icon="IMPORT")
-        L.prop(p, "height")
-        L.prop(p, "offset")
+        for i, t in enumerate(context.scene.studio_style.teams):
+            self.layout.operator("studio.show_team", text=t.name, icon="COMMUNITY").index = i
 
 
-class ST_PT_sprite_anims(_Part, bpy.types.Panel):
-    bl_label = "2. Animations"
-
-    def draw(self, context):
-        L, p = self.layout, context.scene.studio_sprite
-        if not len(p.animations):
-            L.label(text="Press Read Model first", icon="INFO")
-            return
-        r = L.row(align=True)
-        r.operator("studio.sprite_select", text="All").on = True
-        r.operator("studio.sprite_select", text="None").on = False
-        for a in p.animations:
-            c = L.column(align=True)
-            c.prop(a, "enabled", text=a.name)
-            if a.enabled and a.kind != "STATIC":
-                r = c.row(align=True)
-                r.prop(a, "start", text="")
-                r.prop(a, "end", text="")
-                c.prop(a, "loop", text="")
+def data_files(context):
+    return [os.path.join(base_folder(context), f"{default_name(context)}_sprite_data.json")]
 
 
-class ST_PT_sprite_colors(_Part, bpy.types.Panel):
-    bl_label = "3. Colors"
+JOBS["CHARACTER"] = dict(check=job_check, render=job_render, take=take, files=data_files, label="Render Sprite Sheets")
 
-    def draw(self, context):
-        L, st, p = self.layout, context.scene.studio_style, context.scene.studio_sprite
-        r = L.row(align=True)
-        r.label(text="Look")
-        r.menu("ST_MT_sprite_looks", text=p.look or "Same as the Game")
-        look = style.look_values(st, p.look or None)
-        if not len(p.materials):
-            L.label(text="Press Read Model to list the materials", icon="INFO")
-        for m in p.materials:
-            b = L.box().column(align=True)
-            r = b.row(align=True)
-            r.prop(m, "open", text="", icon="DOWNARROW_HLT" if m.open else "RIGHTARROW", emboss=False)
-            r.label(text=m.name)
-            ramped = m.mode == "RAMP" or (m.mode == "GAME" and look["recolor"] == "RAMP")
-            if m.team != "0":
-                b.label(text=f"Team Color {m.team}", icon="COMMUNITY")
-                if int(m.team) > st.team_slots:
-                    b.label(text="Not used: too few team colors", icon="ERROR")
-            elif ramped:
-                b.prop_search(m, "ramp", st, "sections", text="", icon="COLOR")
-            if m.open:
-                b.prop(m, "team", text="")
-                if m.team == "0":
-                    b.prop(m, "mode", text="")
-                if ramped or m.team != "0":
-                    b.prop(m, "shift", slider=True)
-        secs = style.sections_dict(st)
-        if secs:
-            L.label(text="Sections to use:")
-            g = L.grid_flow(row_major=True, columns=3, even_columns=True, align=True)
-            skip = p.skipped.split("\n")
-            for n in secs:
-                g.operator("studio.section_use", text=n, depress=n not in skip).section = n
-
-
-class ST_PT_sprite_output(_Part, bpy.types.Panel):
-    bl_label = "4. Files"
-    bl_options = {"DEFAULT_CLOSED"}
-
-    def draw(self, context):
-        L, p = self.layout, context.scene.studio_sprite
-        L.use_property_split, L.use_property_decorate = True, False
-        L.prop(p, "sprite_name", placeholder=default_name(context))
-        L.prop(p, "folder")
-        L.prop(p, "background")
-        c = L.column(heading="Also Save")
-        for k in ("save_tres", "save_normal", "save_map", "save_teams", "save_shadow", "save_frames", "save_gif"):
-            c.prop(p, k)
-        if p.save_shadow:
-            L.prop(p, "shadow_strength")
-        if p.save_tres:
-            L.prop(p, "res_folder")
-        L.prop(p, "lock")
-        if p.lock and any(p.locked):
-            L.operator("studio.sprite_unlock", icon="X")
-
-
-class ST_PT_sprite_go(_Part, bpy.types.Panel):
-    bl_label = "5. Render"
-
-    def draw(self, context):
-        L, p = self.layout, context.scene.studio_sprite
-        if p.task:
-            L.progress(factor=p.progress, text=p.task)
-            L.label(text="Press Esc to stop", icon="CANCEL")
-            return
-        L.prop(p, "view_dir")
-        r = L.row(align=True)
-        r.operator("studio.sprite_check", icon="VIEWZOOM")
-        r.operator("studio.sprite_preview", icon="RESTRICT_RENDER_OFF")
-        r = L.row()
-        r.scale_y = 1.5
-        r.operator("studio.sprite_render", icon="RENDER_ANIMATION")
-        L.operator("studio.sprite_folder", icon="FILE_FOLDER")
-        if p.shown and ui._icons is not None and p.shown in ui._icons:
-            L.template_icon(ui._icons[p.shown].icon_id, scale=11)
-        if p.info:
-            c = L.box().column(align=True)
-            width = max(18, int(context.region.width / (7 * context.preferences.system.ui_scale)) - 11)
-            for ln in p.info.split("\n"):
-                bad, words, cur, first = ln.startswith("!"), ln.lstrip("! ").split(" "), "", True
-                for wd in words + [None]:
-                    if wd is None or (cur and len(cur) + len(wd) > width):
-                        c.label(text=cur, icon=("ERROR" if bad else "DOT") if first else "BLANK1")
-                        cur, first = "", False
-                    if wd is not None:
-                        cur = f"{cur} {wd}".strip()
-
-
-CLASSES = (ST_Anim, ST_Mat, ST_Sprite, ST_OT_sprite_refresh, ST_OT_sprite_import, ST_OT_sprite_select, ST_OT_sprite_check, ST_OT_sprite_preview,
-           ST_OT_sprite_render, ST_OT_sprite_unlock, ST_OT_sprite_folder, ST_OT_sprite_look, ST_MT_sprite_looks, ST_OT_section_use, ST_PT_sprite,
-           ST_PT_sprite_model, ST_PT_sprite_anims, ST_PT_sprite_colors, ST_PT_sprite_output, ST_PT_sprite_go)
+CLASSES = (ST_Anim, ST_Mat, ST_Sprite, ST_OT_sprite_refresh, ST_OT_sprite_import, ST_OT_sprite_clear, ST_OT_sprite_select, ST_OT_sprite_check,
+           ST_OT_sprite_preview, ST_OT_sprite_render, ST_OT_frame_save, ST_OT_sprite_unlock, ST_OT_sprite_folder, ST_OT_sprite_look, ST_MT_sprite_looks,
+           ST_OT_section_use, ST_OT_show_team, ST_MT_show_team)

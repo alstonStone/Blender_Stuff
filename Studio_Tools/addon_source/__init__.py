@@ -1,50 +1,42 @@
 """Studio Tools: turn 3D models into 2D game art with one shared style."""
-import os
 import bpy
-from . import exr, output, palette, palette_io, pixels, sprite, style, style_ui, ui  # noqa: F401
+from . import exr, kinds, live, output, palette, palette_io, panels, pixels, sprite, style, style_ui, ui  # noqa: F401
 
-MODULES = (style, ui, style_ui, palette, sprite)
+MODULES = (style, ui, style_ui, palette, sprite, kinds, panels, live)
+GROUPS = (("studio_style", style.ST_Style), ("studio_sprite", sprite.ST_Sprite), ("studio_object", kinds.ST_Object), ("studio_icon", kinds.ST_Icon),
+          ("studio_map", kinds.ST_Map))
 
 
 @bpy.app.handlers.persistent
 def _opened(*_):
-    """After opening a file: bring back the game's style, so it stays the same in every file of the project."""
+    """After opening a file: forget pictures that only existed while Blender was running. Styles are never loaded by themselves."""
     for sc in bpy.data.scenes:
-        st = sc.studio_style
-        sp = sc.studio_sprite
-        sp.task, sp.progress, sp.shown = "", 0, ""
-        path = st.path if st.ready else (style.games()[0]["path"] if style.games() else "")
-        if st.dirty and st.ready:
-            continue
-        if path and os.path.isfile(path):
-            try:
-                style.load(sc, path) if st.ready or sc == bpy.context.scene else None
-            except (ValueError, OSError) as e:
-                print("Studio Tools: could not load the game style:", e)
-
-
-def _first_time():
-    if bpy.data.scenes and not bpy.context.scene.studio_style.ready:
-        _opened()
+        p = sc.studio_sprite
+        p.task, p.progress, p.shown = "", 0, ""
+        if sc.studio_style.ready:
+            style.ensure(sc)
+            sprite.make_room(sc)
 
 
 def register():
     for m in MODULES:
         for c in m.CLASSES:
             bpy.utils.register_class(c)
-    bpy.types.Scene.studio_style = bpy.props.PointerProperty(type=style.ST_Style)
-    bpy.types.Scene.studio_sprite = bpy.props.PointerProperty(type=sprite.ST_Sprite)
+    for name, group in GROUPS:
+        setattr(bpy.types.Scene, name, bpy.props.PointerProperty(type=group))
+    bpy.types.WindowManager.studio_live = live.PROP
     bpy.app.handlers.load_post.append(_opened)
-    bpy.app.timers.register(_first_time, first_interval=.3)
+    style.forget_history()
 
 
 def unregister():
     if _opened in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_opened)
-    if bpy.app.timers.is_registered(_first_time):
-        bpy.app.timers.unregister(_first_time)
+    live.stop()
     ui.close()
-    del bpy.types.Scene.studio_style, bpy.types.Scene.studio_sprite
+    del bpy.types.WindowManager.studio_live
+    for name, _ in GROUPS:
+        delattr(bpy.types.Scene, name)
     for m in reversed(MODULES):
         for c in reversed(m.CLASSES):
             bpy.utils.unregister_class(c)

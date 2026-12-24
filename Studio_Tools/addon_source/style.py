@@ -1,4 +1,5 @@
 """The game style: one set of choices shared by every tool, saved in art_style.json."""
+import hashlib
 import json
 import os
 import re
@@ -9,8 +10,8 @@ from . import palette_io, pixels
 
 PATH_OPTIONS = {"PATH_SUPPORTS_BLEND_RELATIVE"}
 TOOLS = {}          # tool name -> (function that finds its settings, [(json key, property name)])
+SLOTS = []         # functions that raise "Colors per Character" when a part needs more
 RENAMED = []       # functions told when a palette section gets a new name
-_games = None       # [{"name", "path"}], newest first
 
 
 def safe(name):
@@ -31,7 +32,8 @@ PPM = [(str(n), f"{n} pixels per meter", f"A 1 meter ball is {n} pixels wide. " 
     ] + [("CUSTOM", "Custom", "Type your own number of pixels per meter")]
 LOOK_TYPES = [("PIXEL", "Pixel Art", "Every pixel is one solid color, with clean shapes and optional outlines"),
               ("SMOOTH", "Smooth", "Ordinary Blender rendering with soft shading and soft edges")]
-BANDS = [("0", "Smooth Shading", "Light fades gradually. With a ramp, every color of the ramp is used"),
+BANDS = [("-1", "Blended", "The most gradual. Mixes in-between colors from your ramp, so the picture has more colors than your palette"),
+         ("0", "Smooth Shading", "Uses every color of the ramp and nothing else. More colors in the ramp = more gradual. Without a ramp, light fades smoothly"),
          ("1", "1 Shade (Flat)", "No light or shadow, one color for each part"),
          ("2", "2 Shades", "Light and shadow only"), ("3", "3 Shades", "Shadow, middle and light"),
          ("4", "4 Shades", "Deep shadow, shadow, light and highlight"), ("5", "5 Shades", "The softest banded shading")]
@@ -54,9 +56,9 @@ LIGHT_PRESETS = {
     "Sunset": dict(sun_strength=2.3, sun_color=(1, .78, .55), sun_softness=0, ambient=.36, ambient_color=(.8, .75, 1), fill=0, rim=.6),
     "Night": dict(sun_strength=1.1, sun_color=(.65, .78, 1), sun_softness=0, ambient=.3, ambient_color=(.6, .7, 1), fill=0, rim=.4)}
 LOOK_KEYS = ("look_type", "bands", "recolor", "one_ramp", "outline", "outer", "lines", "thickness", "auto_dark", "dark_color",
-             "cleanup", "dither", "balance")
+             "cleanup", "dither", "dither_amount", "balance")
 _BASE = dict(look_type="PIXEL", bands="4", recolor="RAMP", one_ramp="", outline="TINTED", outer=True, lines=True, thickness=1,
-             auto_dark=True, dark_color=(.07, .06, .1), cleanup=True, dither=False, balance=0.0)
+             auto_dark=True, dark_color=(.07, .06, .1), cleanup=True, dither=False, dither_amount=1.0, balance=0.0)
 LOOKS = {"Original Colors": {**_BASE, "bands": "0", "recolor": "ORIGINAL", "outline": "NONE", "outer": False, "lines": False},
          "Clean": {**_BASE, "outline": "DARK"}, "Tinted Outline": dict(_BASE),
          "Four-Color Retro": {**_BASE, "recolor": "ONE_RAMP", "outline": "DARK"},
@@ -204,17 +206,76 @@ class ST_TeamPick(bpy.types.PropertyGroup):
     ramp: StringProperty(name="Palette Section", update=changed, description="The section of your palette this team uses for this team color")
 
 
+_naming = False
+
+
+def _on_team_name(self, context):
+    if _naming:
+        return
+    st = self.id_data.studio_style
+    if not self.name.strip() or sum(t.name.lower() == self.name.lower() for t in st.teams) > 1:
+        self.name = free_team_name(st, self.name)                    # two teams with one name would overwrite each other's files
+        return
+    changed(self, context)
+
+
+def free_team_name(st, name=""):
+    """A name no team uses yet: Team 1, Team 2, or Red 2 when Red is taken."""
+    base = re.sub(r" \d+$", "", name.strip()) or "Team"
+    taken, i = {t.name.lower() for t in st.teams}, 1 if base == "Team" else 2
+    while f"{base} {i}".lower() in taken:
+        i += 1
+    return f"{base} {i}"
+
+
+def fix_team_names(st):
+    """Version 3.1 could give two teams the same name."""
+    names = [t.name.lower() for t in st.teams]
+    if len(set(names)) == len(names) and all(names):
+        return
+    if all(re.fullmatch(r"team \d+|", n) for n in names):            # never renamed by hand: simply count again
+        new = [f"Team {i + 1}" for i in range(len(names))]
+    else:
+        new = []
+        for n in (t.name for t in st.teams):
+            i, name = 2, n or "Team"
+            while name.lower() in (x.lower() for x in new):
+                name, i = f"{n or 'Team'} {i}", i + 1
+            new.append(name)
+    set_team_names(st, new)
+
+
+def set_team_names(st, names):
+    """Without the check for doubles, which would stumble over names that are about to change."""
+    global _naming
+    _naming = True
+    try:
+        for t, n in zip(st.teams, names):
+            t.name = n
+    finally:
+        _naming = False
+
+
 class ST_Team(bpy.types.PropertyGroup):
-    name: StringProperty(name="Team Name", update=changed, description="Used in file names, such as Red or Blue")
+    name: StringProperty(name="Team Name", update=_on_team_name, description="Used in file names, such as Red or Blue")
+    use: BoolProperty(name="Save This Team", default=True, update=changed, description="Save finished sheets in this team's colors with every render")
     picks: CollectionProperty(type=ST_TeamPick)
 
 
 def fit_teams(st):
     if not len(st.teams):
         st.teams.add().name = "Team 1"
+    fix_team_names(st)
     for t in st.teams:
         while len(t.picks) < MAX_TEAM:
             t.picks.add()
+
+
+def _on_slots(self, context):
+    if not _quiet:
+        for fn in SLOTS:
+            fn(self.id_data)
+    changed(self, context)
 
 
 class ST_Look(bpy.types.PropertyGroup):
@@ -230,8 +291,9 @@ class ST_Style(bpy.types.PropertyGroup):
     ready: BoolProperty()
     dirty: BoolProperty()
     path: StringProperty()
+    stamp: StringProperty()
     palette_file: StringProperty()
-    game_name: P(StringProperty, "Game Name", "The name of your game. Used for the list of games and the palette file", default="My Game")
+    game_name: P(StringProperty, "Game Name", "The name of your game. Also used for the name of the palette file", default="My Game")
 
     view: P(EnumProperty, "View", "How the game's camera looks at the world", items=VIEWS, default="TOP_DOWN")
     tilt_top: P(FloatProperty, "Angle", "15 = low, you see mostly fronts. 90 = straight down, you see only tops", default=60, min=15, max=90, precision=1)
@@ -267,13 +329,15 @@ class ST_Style(bpy.types.PropertyGroup):
     auto_dark: P(BoolProperty, "Darkest in Palette", "The dark outline takes the darkest color in your palette", default=True)
     dark_color: P(FloatVectorProperty, "Outline Color", "The color of the dark outline", subtype="COLOR_GAMMA", size=3, min=0, max=1, default=(.07, .06, .1))
     cleanup: P(BoolProperty, "Clean Up", "Remove lone pixels, and pixels that blink for a single frame", default=True)
-    dither: P(BoolProperty, "Dithering", "Blend neighboring shades with a checker pattern", default=False)
+    dither: P(BoolProperty, "Dithering", "Fades between shades with a dot pattern, so few colors look like more", default=False)
+    dither_amount: P(FloatProperty, "Dither Strength", "Low = dots only where two shades meet. High = dots fade across the whole surface",
+                     default=1, min=.05, max=1, subtype="FACTOR")
     balance: P(FloatProperty, "Brightness", "Higher = more of the model uses its light shades. Lower = more uses its dark shades", default=0, min=-1, max=1)
 
     sections: CollectionProperty(type=ST_PalSection)
     color_limit: P(EnumProperty, "Color Limit", "Warn when the palette reaches this many colors. You can still add more", items=LIMITS, default="32")
-    team_slots: P(IntProperty, "Colors per Character", "How many different team colors one character can have, such as a main color and a trim color",
-                  default=2, min=1, max=MAX_TEAM)
+    team_slots: P(IntProperty, "Colors per Character", "How many parts of one character change with the team. 1 = only a main color. "
+                  "2 = also a second color, such as trim. This isn't the number of teams", default=2, min=1, max=MAX_TEAM, update=_on_slots)
     teams: CollectionProperty(type=ST_Team)
 
     renderer: P(EnumProperty, "Renderer", "The Blender renderer every tool uses", items=RENDERERS, default="CYCLES")
@@ -405,7 +469,7 @@ def to_dict(scene):
     d["palette"] = [palette_io.to_hex(c) for c in all_colors(st)]
     d["palette_sections"] = [{"name": s.name, "dark_to_light": s.sort, "colors": [palette_io.to_hex(c) for c in ramp(s)]} for s in st.sections]
     d["palette_file"] = st.palette_file
-    d["team_colors"]["teams"] = [{"name": t.name, "sections": [p.ramp for p in t.picks[:st.team_slots]]} for t in st.teams]
+    d["team_colors"]["teams"] = [{"name": t.name, "sections": [p.ramp for p in t.picks[:st.team_slots]], "save": t.use} for t in st.teams]
     d["tools"] = {}
     for tool, (find, fields) in TOOLS.items():
         p = find(scene)
@@ -450,6 +514,8 @@ def ensure(scene):
                 st.sections.add().name = n
         fit_teams(st)
         st.ready = True
+        for fn in SLOTS:
+            fn(scene)
 
 
 def from_dict(scene, d, folder=""):
@@ -497,10 +563,12 @@ def from_dict(scene, d, folder=""):
             st.teams.clear()
             for t in teams:
                 item = st.teams.add()
-                item.name = t["name"]
-                fit_teams(st)
+                item.use = bool(t.get("save", True))
+                while len(item.picks) < MAX_TEAM:
+                    item.picks.add()
                 for p, r in zip(item.picks, t["sections"]):
                     p.ramp = r
+            set_team_names(st, [str(t["name"]) for t in teams])         # doubles are fixed by ensure, once all are here
         for tool, (find, fields) in TOOLS.items():
             p = find(scene)
             for key, attr in fields:
@@ -552,8 +620,7 @@ def save(scene, path):
         json.dump(d, fh, indent=2)
     os.replace(tmp, path)
     with quiet():
-        st.dirty = False
-    remember(st.game_name, path)
+        st.dirty, st.stamp = False, fingerprint(path)
 
 
 def load(scene, path):
@@ -567,47 +634,40 @@ def load(scene, path):
         if "game_name" not in d:
             d["game_name"] = os.path.basename(os.path.dirname(path)) or "My Game"
     from_dict(scene, d, os.path.dirname(path))
-    remember(scene.studio_style.game_name, path)
+    with quiet():
+        scene.studio_style.stamp = fingerprint(path)
 
 
-# ---------------------------------------------------------------- list of games
-def _games_file():
+# ---------------------------------------------------------------- was the file changed somewhere else?
+_seen = {}
+
+
+def fingerprint(path):
+    """A short code for what the file holds now. Empty when there is no file."""
     try:
-        folder = bpy.utils.extension_path_user(__package__, create=True)
-    except (ValueError, AttributeError):
-        folder = os.path.join(bpy.utils.user_resource("CONFIG", create=True))
-    return os.path.join(folder, "studio_games.json")
+        when = os.path.getmtime(path)
+        if _seen.get(path, (None,))[0] != when:
+            with open(path, "rb") as fh:
+                _seen[path] = when, hashlib.sha1(fh.read()).hexdigest()
+        return _seen[path][1]
+    except OSError:
+        return ""
 
 
-def games():
-    global _games
-    if _games is None:
-        try:
-            with open(_games_file(), encoding="utf-8") as fh:
-                _games = json.load(fh)
-        except (OSError, ValueError):
-            _games = []
-    return _games
+def file_state(st):
+    """'none' = never saved, 'missing' = the file is gone, 'newer' = changed outside this Blender file, 'same' = up to date."""
+    if not st.path:
+        return "none"
+    now = fingerprint(st.path)
+    return "missing" if not now else "same" if now == st.stamp or not st.stamp else "newer"
 
 
-def _store_games():
+def forget_history():
+    """Earlier versions kept a list of every style you opened. Delete it."""
     try:
-        with open(_games_file(), "w", encoding="utf-8") as fh:
-            json.dump(_games, fh, indent=2)
-    except OSError as e:
-        print("Studio Tools: could not save the list of games:", e)
-
-
-def remember(name, path):
-    global _games
-    _games = [{"name": name, "path": path}] + [g for g in games() if os.path.normcase(g["path"]) != os.path.normcase(path)]
-    _store_games()
-
-
-def forget(path):
-    global _games
-    _games = [g for g in games() if g["path"] != path]
-    _store_games()
+        os.remove(os.path.join(bpy.utils.extension_path_user(__package__, create=False), "studio_games.json"))
+    except (ValueError, AttributeError, OSError):
+        pass
 
 
 CLASSES = (ST_PalColor, ST_PalSection, ST_TeamPick, ST_Team, ST_Look, ST_Style)

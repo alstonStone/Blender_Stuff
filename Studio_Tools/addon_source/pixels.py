@@ -2,6 +2,7 @@
 import numpy as np
 
 THRESHOLDS = {1: (), 2: (.4,), 3: (.28, .66), 4: (.16, .46, .8), 5: (.12, .34, .58, .84)}
+KIND = np.array([.35, 1., 1.])                                          # how much brightness, and the two parts of hue, count
 FALLBACK_DARK = np.array([18., 15., 26.])
 
 
@@ -39,12 +40,13 @@ def luma(rgb):
 
 
 def nearest(rgb, pal):
-    """Index of the closest palette color for every pixel."""
+    """Index of the closest palette color for every pixel. Being the same kind of color counts more than being equally bright,
+    so dark skin becomes a dark skin color and not a gray."""
     flat = rgb.reshape(-1, 3)
     u, inv = np.unique(np.clip(np.rint(flat), 0, 255).astype(np.uint8), axis=0, return_inverse=True)
     a, b, best = oklab(u), oklab(pal), np.empty(len(u), int)
     for i in range(0, len(u), 4096):
-        best[i:i + 4096] = ((a[i:i + 4096, None] - b) ** 2).sum(-1).argmin(1)
+        best[i:i + 4096] = ((a[i:i + 4096, None] - b) ** 2 @ KIND).argmin(1)
     return best[inv.ravel()].reshape(rgb.shape[:-1])
 
 
@@ -85,12 +87,15 @@ def _cells(a, s):
     return a.reshape(h // s, s, w // s, s, *a.shape[2:]).swapaxes(1, 2).reshape(h // s, w // s, s * s, *a.shape[2:])
 
 
-def reduce(raw, s):
-    """raw: alpha, mat, obj (integer ids), light, base, normal, depth, combined, each s times too big.
+def reduce(raw, s, seen=None):
+    """seen: a dict shared by neighbouring pieces of one picture, so a part has the same number in all of them.
+    raw: alpha, mat, obj (integer ids), light, base, normal, depth, combined, each s times too big.
     Every output pixel belongs to the part covering most of it."""
     a = raw["alpha"] > .5
-    _, part = np.unique(raw["obj"].astype(np.uint64) << np.uint64(32) | raw["mat"].astype(np.uint64), return_inverse=True)
-    part = np.where(a, part.reshape(a.shape) + 1, 0)
+    u, part = np.unique(raw["obj"].astype(np.uint64) << np.uint64(32) | raw["mat"].astype(np.uint64), return_inverse=True)
+    seen = {} if seen is None else seen
+    order = [seen.setdefault(int(k), len(seen) + 1) for k in u]
+    part = np.where(a, np.array(order)[part.reshape(a.shape)], 0)
     if s == 1:
         n = raw["normal"] / np.maximum(np.linalg.norm(raw["normal"], axis=-1, keepdims=True), 1e-6)
         return dict(a=a, part=part, mat=np.where(a, raw["mat"], 0), light=raw["light"], base=raw["base"], n=n,
@@ -98,8 +103,8 @@ def reduce(raw, s):
     A, P = _cells(a, s), _cells(part, s)
     cover = A.mean(-1) >= .5
     best, most = np.zeros(cover.shape, int), np.zeros(cover.shape, int)
-    for k in np.unique(part):
-        if k:
+    for k in order:                                                 # always in the same order, so ties end the same way everywhere
+        if (part == k).any():
             c = (P == k).sum(-1)
             m = c > most
             best[m], most[m] = k, c[m]
@@ -125,10 +130,28 @@ def light_level(q, ambient, balance=0.0):
     return (lum - .4) / .7 + balance, tint
 
 
-def shade_index(q, x, bands, dither=False, cleanup=True):
+BAYER = (np.array([[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]]) + .5) / 16 - .5
+
+
+def dots(q):
+    """The classic 4 x 4 dither pattern, -0.5 to 0.5. "at" keeps it running on across pieces of a map."""
+    y, x = np.indices(q["a"].shape)
+    y, x = y + q.get("at", (0, 0))[0], x + q.get("at", (0, 0))[1]
+    return BAYER[y % 4, x % 4]
+
+
+def blended(ramp, t):
+    """Colors between the ramp's colors. t = 0 is the darkest, len(ramp) - 1 the lightest."""
+    lab = oklab(np.asarray(ramp, float))
+    t = np.clip(t, 0, len(lab) - 1)
+    i = np.minimum(t.astype(int), max(len(lab) - 2, 0))
+    j = np.minimum(i + 1, len(lab) - 1)
+    return np.rint(from_oklab(lab[i] + (lab[j] - lab[i]) * (t - i)[:, None]))
+
+
+def shade_index(q, x, bands, dither=0.0, cleanup=True):
     if dither and bands > 1:
-        yy, xx = np.indices(x.shape)
-        x = x + ((xx + yy) % 2 - .5) * .16
+        x = x + dots(q) * {2: .5, 3: .38, 4: .31, 5: .24}[bands] * dither
     f = np.digitize(x, THRESHOLDS[bands])
     if cleanup and not dither:
         for _ in range(2):
@@ -140,17 +163,10 @@ def shade_index(q, x, bands, dither=False, cleanup=True):
     return f
 
 
-def steady(shades, mats):
-    """Remove one-frame blinks: a pixel that changes shade for a single frame and changes back."""
-    n = len(shades)
-    if n < 4:
-        return shades
-    out = [s.copy() for s in shades]
-    for i in range(1, n - 1):
-        a, b, c = shades[i - 1], shades[i], shades[i + 1]
-        m = (a == c) & (a != b) & (mats[i - 1] == mats[i]) & (mats[i + 1] == mats[i]) & (mats[i] > 0)
-        out[i][m] = a[m]
-    return out
+def steady(a, b, c, ma, mb, mc):
+    """Remove one-frame blinks: a pixel that changes shade for a single frame (b) and changes back."""
+    m = (a == c) & (a != b) & (ma == mb) & (mc == mb) & (mb > 0)
+    return np.where(m, a, b)
 
 
 def inner_lines(q, ppm):
@@ -194,7 +210,8 @@ def compose(q, x, tint, f, mats, look, palette, ppm):
                 tab = resample(ramp, n)
             else:
                 n, tab = k, np.asarray(ramp, float)
-                i = np.clip((lx * k).astype(int), 0, k - 1)
+                ly = lx + dots(q)[m] / k * look["dither_amount"] if look["dither"] and not look["blend"] and not info["glow"] else lx
+                i = np.clip(np.floor(ly * k).astype(int), 0, k - 1)
             top = np.where(i >= n / 2, min(1, n - 1), 0) if n > 1 else np.zeros_like(i)
             if n == 1:                                                 # flat: outline still needs a darker shade
                 full = np.asarray(ramp, float)
@@ -205,8 +222,13 @@ def compose(q, x, tint, f, mats, look, palette, ppm):
             ln = line[m]
             if tinted and n > 1:
                 i = np.where(ln, np.maximum(i - 1, 0), i)
-            rgb[m] = tab[i]
-            pos[m] = i / (n - 1) if n > 1 else .6
+            if look["blend"] and n > 1:
+                t = np.clip(lx * n - .5, 0, n - 1)
+                t = np.where(ln & tinted, np.maximum(t - 1, 0), t)
+                rgb[m], pos[m] = blended(tab, t), t / (n - 1)
+            else:
+                rgb[m] = tab[i]
+                pos[m] = i / (n - 1) if n > 1 else .6
             if ln.any() and (not tinted or n == 1):
                 c = rgb[m]
                 c[ln] = np.asarray(ramp, float)[0] if tinted else dark

@@ -81,7 +81,8 @@ class ST_OT_suggest(bpy.types.Operator):
     index: IntProperty(options={"HIDDEN"})
     color: FloatVectorProperty(name="Start From", subtype="COLOR_GAMMA", size=3, min=0, max=1, default=(.76, .23, .21),
                                description="The main color. It stays in the ramp exactly as it is")
-    count: IntProperty(name="Number of Colors", default=4, min=2, max=9, description="How many colors the ramp should have")
+    count: IntProperty(name="Number of Colors", default=4, min=2, max=16,
+                       description="How many colors the ramp should have. More = more gradual shading, but fewer colors left for the rest of your palette")
     shift: FloatProperty(name="Hue Shift", default=1, min=0, max=2, description="0 = only darker and lighter. Higher = cooler shadows and warmer highlights")
     replace: BoolProperty(name="Replace This Section's Colors", default=True, description="Off = add the suggested colors to the ones already there")
 
@@ -98,7 +99,9 @@ class ST_OT_suggest(bpy.types.Operator):
         L, r = self.layout, self.colors()
         row = L.row()
         row.template_icon(ui.ball_icon(r, 0), scale=5)
-        row.label(text="  ".join(palette_io.to_hex(c) for c in r))
+        names = row.column(align=True)
+        for i in range(0, len(r), 4):
+            names.label(text="  ".join(palette_io.to_hex(c) for c in r[i:i + 4]))
         for p in ("color", "count", "shift", "replace"):
             L.prop(self, p)
 
@@ -247,7 +250,7 @@ class ST_PT_palette(bpy.types.Panel):
         r = L.row(align=True)
         r.operator("studio.palette_import", text="Import", icon="IMPORT")
         r.operator("studio.palette_export", text="Export", icon="EXPORT")
-        bands = int(st.bands) if st.look_type == "PIXEL" else 0
+        bands = max(int(st.bands), 0) if st.look_type == "PIXEL" else 0
         for i, s in enumerate(st.sections):
             b = L.box()
             r = b.row(align=True)

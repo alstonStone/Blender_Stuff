@@ -15,10 +15,10 @@ def redraw(context):
 
 class ST_OT_style_new(bpy.types.Operator, ExportHelper):
     """Create a style file for a new game. Your Godot project folder is a good place for it"""
-    bl_idname, bl_label = "studio.style_new", "New Game Style"
+    bl_idname, bl_label = "studio.style_new", "Create New Style"
     filename_ext = ".json"
     filter_glob: StringProperty(default="*.json", options={"HIDDEN"})
-    game_name: StringProperty(name="Game Name", default="My Game", description="The name of your game, shown in the list of games")
+    game_name: StringProperty(name="Game Name", default="My Game", description="The name of your game")
 
     def invoke(self, context, event):
         self.filepath = "art_style.json"
@@ -29,7 +29,7 @@ class ST_OT_style_new(bpy.types.Operator, ExportHelper):
 
     def execute(self, context):
         if os.path.exists(self.filepath):
-            self.report({"ERROR"}, "A style file is already there. Use Open Game Style, or choose another folder")
+            self.report({"ERROR"}, "A style file is already there. Use Load Style, or choose another folder")
             return {"CANCELLED"}
         sc = context.scene
         with style.quiet():
@@ -49,12 +49,8 @@ class ST_OT_style_new(bpy.types.Operator, ExportHelper):
 def _load(op, context, path):
     try:
         style.load(context.scene, path)
-    except FileNotFoundError:
-        style.forget(path)
-        op.report({"ERROR"}, "That style file no longer exists, so it was removed from the list")
-        return {"CANCELLED"}
     except (ValueError, OSError) as e:
-        op.report({"ERROR"}, f"Could not open the style: {e}")
+        op.report({"ERROR"}, f"Could not load the style: {e}")
         return {"CANCELLED"}
     redraw(context)
     op.report({"INFO"}, f"Loaded the style for {context.scene.studio_style.game_name}")
@@ -62,8 +58,8 @@ def _load(op, context, path):
 
 
 class ST_OT_style_open(bpy.types.Operator, ImportHelper):
-    """Open an art_style.json file. Every tab changes to match it. Files from the older tools work too"""
-    bl_idname, bl_label = "studio.style_open", "Open Game Style"
+    """Load an art_style.json file. Every tab changes to match it. Files from the older tools work too"""
+    bl_idname, bl_label = "studio.style_open", "Load Style"
     filename_ext = ".json"
     filter_glob: StringProperty(default="*.json", options={"HIDDEN"})
 
@@ -71,19 +67,18 @@ class ST_OT_style_open(bpy.types.Operator, ImportHelper):
         return _load(self, context, self.filepath)
 
 
-class ST_OT_style_pick(bpy.types.Operator):
-    """Switch to this game's style. Unsaved changes to the current style are lost"""
-    bl_idname, bl_label = "studio.style_pick", "Use This Game"
-    path: StringProperty()
+class ST_OT_style_reload(bpy.types.Operator):
+    """Load the style file again, with the changes that were made to it somewhere else"""
+    bl_idname, bl_label = "studio.style_reload", "Load the Newer Version"
 
     def invoke(self, context, event):
         if context.scene.studio_style.dirty:
             return context.window_manager.invoke_confirm(
-                self, event, title="Unsaved changes", message="Switching games loses your unsaved style changes.", confirm_text="Switch Anyway")
+                self, event, title="Unsaved changes", message="Loading the file again loses your unsaved style changes.", confirm_text="Load Anyway")
         return self.execute(context)
 
     def execute(self, context):
-        return _load(self, context, self.path)
+        return _load(self, context, context.scene.studio_style.path)
 
 
 class ST_OT_style_save_as(bpy.types.Operator, ExportHelper):
@@ -93,7 +88,8 @@ class ST_OT_style_save_as(bpy.types.Operator, ExportHelper):
     filter_glob: StringProperty(default="*.json", options={"HIDDEN"})
 
     def invoke(self, context, event):
-        self.filepath = context.scene.studio_style.path or "art_style.json"
+        path = context.scene.studio_style.path
+        self.filepath = path if os.path.isdir(os.path.dirname(path)) else os.path.basename(path.replace("\\", "/")) or "art_style.json"
         return super().invoke(context, event)
 
     def execute(self, context):
@@ -109,7 +105,8 @@ class ST_OT_style_save(bpy.types.Operator):
     bl_idname, bl_label = "studio.style_save", "Save Style"
 
     def invoke(self, context, event):
-        if not context.scene.studio_style.path:
+        path = context.scene.studio_style.path
+        if not path or not os.path.isdir(os.path.dirname(path)):
             return bpy.ops.studio.style_save_as("INVOKE_DEFAULT")
         return self.execute(context)
 
@@ -208,7 +205,8 @@ class ST_OT_team_add(bpy.types.Operator):
 
     def execute(self, context):
         st = context.scene.studio_style
-        st.teams.add().name = f"Team {len(st.teams)}"
+        name = style.free_team_name(st)
+        st.teams.add().name = name
         style.fit_teams(st)
         style.changed(st, context)
         return {"FINISHED"}
@@ -295,8 +293,10 @@ class ST_PT_look(_Child, bpy.types.Panel):
                     L.prop(st, "dark_color")
         if st.look_type == "PIXEL":
             L.prop(st, "cleanup")
-            if st.bands not in ("0", "1"):
+            if st.bands not in ("-1", "1"):
                 L.prop(st, "dither")
+                if st.dither:
+                    L.prop(st, "dither_amount", text="Strength", slider=True)
             L.prop(st, "balance", slider=True)
 
 
@@ -329,7 +329,7 @@ class ST_PT_teams(_Child, bpy.types.Panel):
 
     def draw(self, context):
         L, st = self.layout, context.scene.studio_style
-        L.label(text="Mark parts in Sprites tab", icon="INFO")
+        L.label(text="Mark parts in the Capture tab", icon="INFO")
         L.prop(st, "team_slots")
         for i, t in enumerate(st.teams):
             b = L.box()
@@ -338,7 +338,7 @@ class ST_PT_teams(_Child, bpy.types.Panel):
             if len(st.teams) > 1:
                 r.operator("studio.team_remove", text="", icon="X").index = i
             for k, p in enumerate(t.picks[:st.team_slots]):
-                b.prop_search(p, "ramp", st, "sections", text=f"Color {k + 1}")
+                b.prop_search(p, "ramp", st, "sections", text=("Main Color", "Second Color", "Third Color")[k] if k < 3 else f"Color {k + 1}")
         L.operator("studio.team_add", icon="ADD")
 
 
@@ -355,6 +355,6 @@ class ST_PT_output(_Child, bpy.types.Panel):
         L.prop(st, "max_size")
 
 
-CLASSES = (ST_OT_style_new, ST_OT_style_open, ST_OT_style_pick, ST_OT_style_save_as, ST_OT_style_save, ST_OT_look, ST_OT_look_save,
+CLASSES = (ST_OT_style_new, ST_OT_style_open, ST_OT_style_reload, ST_OT_style_save_as, ST_OT_style_save, ST_OT_look, ST_OT_look_save,
            ST_OT_look_remove, ST_MT_looks, ST_OT_light, ST_MT_lights, ST_OT_team_add, ST_OT_team_remove, ST_PT_style, ST_PT_look,
            ST_PT_light, ST_PT_teams, ST_PT_output)

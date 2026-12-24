@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "studio_tools"
-version = "3.0.0"
+version = "3.2.0"
 name = "Studio Tools"
 tagline = "Turn 3D models into game-ready 2D sprites with one shared style"
 maintainer = "Studio Tools"

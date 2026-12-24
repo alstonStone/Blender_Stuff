@@ -9,7 +9,14 @@ import numpy as np
 LOOPS = {"ONCE": 0, "LOOP": 1, "PINGPONG": 2}
 
 
-def png(path, a):
+def about(frames, dirs, fw, fh, fps, loop, columns):
+    """The layout, written inside the PNG, so a sheet can be read without its data file. dirs: [(name, label, angle)]"""
+    return {"format": "studio_sheet", "frames": frames, "directions": len(dirs), "direction_names": [d[1] for d in dirs],
+            "direction_angles": [round(d[2], 4) for d in dirs], "frame_width": fw, "frame_height": fh, "columns": columns,
+            "fps": round(fps, 4), "loop": loop.lower()}
+
+
+def png(path, a, info=None):
     a = np.ascontiguousarray(a)
     h, w = a.shape[:2]
     kind = {4: 6, 3: 2}[a.shape[2]]
@@ -20,6 +27,7 @@ def png(path, a):
     def chunk(t, d):
         return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
     data = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, kind, 0, 0, 0))
+            + (chunk(b"tEXt", b"Studio Tools\0" + json.dumps(info).encode("ascii")) if info else b"")
             + chunk(b"IDAT", zlib.compress(raw.tobytes(), 6)) + chunk(b"IEND", b""))
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "wb") as fh:
@@ -109,6 +117,101 @@ def tres(path, res_folder, anims, dir_names, fw, fh, single):
     with open(path, "w", encoding="utf-8", newline="\n") as fh_:
         fh_.write('[gd_resource type="SpriteFrames" format=3]\n\n' + "\n".join(ext) + "\n\n" + "\n".join(sub)
                   + "\n[resource]\nanimations = [" + ", ".join(out) + "]\n")
+
+
+def _line(node, **props):
+    return node + "\n" + "".join(f"{k} = {v}\n" for k, v in props.items()) + "\n"
+
+
+class Scene:
+    """Collects the parts of a Godot scene file."""
+    def __init__(self, res):
+        self.res, self.ext, self.sub, self.nodes = res.rstrip("/"), [], [], []
+
+    def texture(self, file, normal=None):
+        """A reference to a picture, joined with its normal map when it has one."""
+        ids = []
+        for f in (file, normal):
+            if f:
+                self.ext.append(f'[ext_resource type="Texture2D" path="{self.res}/{f}" id="{len(self.ext) + 1}"]')
+                ids.append(len(self.ext))
+        if len(ids) == 1:
+            return f'ExtResource("{ids[0]}")'
+        self.sub.append(f'[sub_resource type="CanvasTexture" id="t{len(self.sub) + 1}"]\ndiffuse_texture = ExtResource("{ids[0]}")\n'
+                        f'normal_texture = ExtResource("{ids[1]}")\n')
+        return f'SubResource("t{len(self.sub)}")'
+
+    def node(self, name, kind, parent=None, **props):
+        at = f' parent="{parent}"' if parent else ""
+        self.nodes.append(_line(f'[node name="{name}" type="{kind}"{at}]', **props))
+
+    def save(self, path):
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("[gd_scene format=3]\n\n" + "\n".join(self.ext) + "\n\n" + "\n".join(self.sub) + ("\n" if self.sub else "") + "".join(self.nodes))
+
+
+def object_scene(path, res, name, view, offset, crisp):
+    """A picture with its shadow and collision shape. The scene's own position is the anchor, so sorting by Y works."""
+    s = Scene(res)
+    root = {"texture_filter": 1} if crisp else {}                    # 1 = Nearest, which keeps pixels sharp
+    s.node(name, "StaticBody2D" if view["collision"] else "Node2D", **root)
+    sh = view.get("shadow")
+    if sh:
+        s.node("Shadow", "Sprite2D", ".", z_index=-1, texture=s.texture(sh["picture"]), offset=f"Vector2({sh['offset'][0]:g}, {sh['offset'][1]:g})",
+               hframes=sh["hframes"], vframes=sh["vframes"], frame=sh["frame"])
+    s.node("Picture", "Sprite2D", ".", texture=s.texture(view["picture"], view.get("normal")), offset=f"Vector2({offset[0]:g}, {offset[1]:g})",
+           hframes=view["hframes"], vframes=view["vframes"], frame=view["frame"])
+    if view["collision"]:
+        s.node("Collision", "CollisionPolygon2D", ".", polygon="PackedVector2Array(" + ", ".join(f"{x}, {y}" for x, y in view["collision"]) + ")")
+    s.save(path)
+
+
+def map_scene(path, res, name, layers, crisp, side):
+    """Every picture of a map in its place. Layers that scroll at another speed use Godot's Parallax2D."""
+    s = Scene(res)
+    s.node(name, "Node2D", **({"texture_filter": 1} if crisp else {}))
+    for lay in layers:
+        z = 10 if lay["name"] == "Near" else -10                      # behind the characters, or in front of them
+        if lay["name"] == "Main":
+            s.node("Main", "Node2D", ".", z_index=z)
+        else:
+            s.node(lay["name"], "Parallax2D", ".", z_index=z, scroll_scale=f"Vector2({lay['scroll_speed']:g}, 1)")
+        for i, q in enumerate(lay["pictures"]):
+            s.node(f"Picture{i + 1}", "Sprite2D", lay["name"], position=f"Vector2({q['x']}, {q['y']})", texture=s.texture(q["picture"], q.get("normal")), centered="false")
+    s.save(path)
+
+
+def video(path, folder, count, fps, w, h):
+    """Turns numbered pictures (0001.png) into an MP4, with Blender's own video writer."""
+    import bpy
+    t = bpy.data.scenes.new("Studio Tools Video")
+    try:
+        t.view_settings.view_transform = "Standard"
+        t.display_settings.display_device = "sRGB"
+        r = t.render
+        r.resolution_x, r.resolution_y, r.resolution_percentage = w, h, 100
+        r.fps, r.fps_base = fps, 1
+        t.frame_start, t.frame_end = 1, count
+        r.use_sequencer, r.use_compositing = True, False
+        ed = t.sequence_editor_create()
+        strip = ed.strips.new_image("Spin", os.path.join(folder, "0001.png"), 1, 1)
+        for i in range(2, count + 1):
+            strip.elements.append(f"{i:04d}.png")
+        strip.frame_final_duration = count
+        im = r.image_settings
+        im.media_type = "VIDEO"
+        im.file_format = "FFMPEG"
+        f = r.ffmpeg
+        f.format, f.codec, f.constant_rate_factor, f.gopsize = "MPEG4", "H264", "HIGH", fps
+        f.audio_codec = "NONE"
+        r.use_file_extension = False
+        r.filepath = path
+        with bpy.context.temp_override(scene=t):
+            bpy.ops.render.render(animation=True)
+        if not os.path.isfile(path):
+            raise RuntimeError("Blender could not write the video")
+    finally:
+        bpy.data.scenes.remove(t)
 
 
 def gif(path, frames, fps, bg=(70, 72, 84)):

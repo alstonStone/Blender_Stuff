@@ -4,12 +4,32 @@ import os
 import re
 import shutil
 import tempfile
+import bmesh
 import bpy
 import numpy as np
 from . import exr, pixels
 
 GEO = {"MESH", "CURVE", "CURVES", "SURFACE", "FONT", "META", "VOLUME", "POINTCLOUD", "GREASEPENCIL"}
 SUPER = 4                                                       # samples across one pixel, for the Pixel Art look
+
+
+def free_memory():
+    """Memory that programs can still use, in bytes."""
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class Status(ctypes.Structure):
+                _fields_ = [("size", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [(n, ctypes.c_ulonglong) for n in "abcdefg"]
+            s = Status()
+            s.size = ctypes.sizeof(s)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(s)):
+                return s.b                                          # a = all memory, b = free memory
+        with open("/proc/meminfo", encoding="ascii") as fh:
+            return next(int(ln.split()[1]) * 1024 for ln in fh if ln.startswith("MemAvailable"))
+    except (OSError, ValueError, StopIteration, AttributeError):
+        pass
+    return 6 << 30
 
 
 # ---------------------------------------------------------------- which objects
@@ -159,6 +179,13 @@ def material_info(mat):
     return (204, 204, 204), True, False
 
 
+def bare(o):
+    """Does this object have surfaces without a material?"""
+    if o.type not in GEO or o.type in {"VOLUME", "GREASEPENCIL"}:
+        return False
+    return not len(o.material_slots) or any(s.material is None for s in o.material_slots)
+
+
 def used_materials(objs):
     out = []
 
@@ -238,6 +265,8 @@ class Studio:
     """Use as: with Studio(...) as s: s.shoot(...). Everything it makes is removed at the end."""
     def __init__(self, scene, view_layer, objs, cfg):
         self.src, self.layer, self.objs, self.cfg = scene, view_layer, objs, cfg
+        self.reach = 0.0                                          # how far the scene stretches from the anchor, for big maps
+        self.slices, self.alias, self.sliced = [], {}, None
 
     def __enter__(self):
         self.made, self.hidden = [], []
@@ -287,6 +316,7 @@ class Studio:
         r.resolution_percentage = 100
         r.use_file_extension = False
         r.use_overwrite, r.use_placeholder = True, False
+        r.use_persistent_data = False                             # faster, but it can crash Blender 5.3 when the picture size changes
         r.use_stamp_frame = r.use_stamp_scene = True              # written into the file, and checked after every capture
         im = r.image_settings
         im.media_type = "MULTI_LAYER_IMAGE"
@@ -347,6 +377,10 @@ class Studio:
             o, d = nt.nodes.new("ShaderNodeOutputMaterial"), nt.nodes.new("ShaderNodeBsdfDiffuse")
             d.inputs["Color"].default_value = (1, 1, 1, 1)
             nt.links.new(d.outputs[0], o.inputs["Surface"])
+        self.cuts = None
+        if cfg.get("cut"):
+            self.cuts = self._keep(bpy.data.collections.new("ST Cut"))
+            t.collection.children.link(self.cuts)
         if not smooth:
             v = t.view_layers.new("light")
             v.material_override = self.clay
@@ -391,6 +425,7 @@ class Studio:
             except ReferenceError:
                 pass
         self.hidden = []
+        self._unslice()
         if getattr(self, "scene", None):
             bpy.data.scenes.remove(self.scene)
             self.scene = None
@@ -406,6 +441,53 @@ class Studio:
         except ReferenceError:
             pass
 
+    # ---- Cut Line
+    def _unslice(self):
+        for o in self.slices:
+            try:
+                me = o.data
+                bpy.data.objects.remove(o)
+                bpy.data.meshes.remove(me)
+            except ReferenceError:
+                pass
+        self.slices, self.alias = [], {}
+
+    def slice(self, view):
+        """Replace the walls with copies that stop at the Cut Line. The real model isn't touched."""
+        cut = self.cfg.get("cut")
+        if not cut or self.sliced == view.a:
+            return
+        self._unslice()
+        self.sliced = view.a
+        dg = self.scene.view_layers[0].depsgraph
+        dg.update()
+        n = np.array([math.sin(view.a), -math.cos(view.a), 0.])         # from the map toward the camera, level with the ground
+        found = []
+        for inst in dg.object_instances:
+            o = inst.object
+            owner = inst.parent.original if inst.is_instance and inst.parent else o.original
+            if owner in cut["walls"] and o.type in GEO - {"VOLUME", "GREASEPENCIL", "POINTCLOUD", "CURVES"}:
+                found.append((o, inst.matrix_world.copy(), owner))
+        for o, m, owner in found:
+            me = bpy.data.meshes.new_from_object(o, preserve_all_data_layers=True, depsgraph=dg)
+            me.transform(m)
+            if m.is_negative:
+                me.flip_normals()
+            cut_mesh(me, np.array(cut["center"]) + n * cut["distance"], n, cut["keep"])
+            c = bpy.data.objects.new("ST Cut", me)
+            self.cuts.objects.link(c)
+            self.slices.append(c)
+            self.alias[c.name] = o.name
+            if owner not in self.hidden:
+                self.hidden.append(owner)
+                owner.hide_render = True
+        self.scene.view_layers[0].update()
+
+    def shown(self):
+        """The objects that end up in the picture."""
+        walls = self.cfg["cut"]["walls"] if self.slices else ()
+        return [o for o in self.objs if o not in walls] + self.slices
+
     def go_to(self, frame):
         self.scene.frame_set(int(frame), subframe=float(frame) - int(frame))
 
@@ -414,14 +496,14 @@ class Studio:
         left, top, w, h = box
         s, r, t = self.super, self.scene.render, self.scene
         cx, cy = (left + w / 2) / view.ppm, (top - h / 2) / view.ppm / view.stretch
-        far = 200 + max(w, h) / view.ppm * 2
+        far = 200 + max(w, h) / view.ppm * 2 + self.reach * 2
         center = np.asarray(anchor) + view.right * cx + view.up * cy
         self.cam.location = center - view.forward * far
         self.cam.rotation_euler = (math.pi / 2 - view.t, 0, view.a)
         self.cam.data.ortho_scale = w / view.ppm
         self.cam.data.clip_end = far * 2 + 100
         for o, tip, turn in self.suns:
-            o.rotation_euler = (tip, 0, view.a + turn)
+            o.rotation_euler = (tip, 0, self.cfg.get("sun_at", view.a) + turn)
         r.resolution_x, r.resolution_y = w * s, h * s
         r.pixel_aspect_x, r.pixel_aspect_y = view.stretch, 1
         if self.cfg["shadow"]:
@@ -456,10 +538,66 @@ class Studio:
         if out["base"] is None:
             out["base"] = np.full_like(comb, .6)
         out["names"] = exr.crypto_names(text, "data.CryptoMaterial")
+        out["objects"] = {i: self.alias.get(n, n) for i, n in exr.crypto_names(text, "data.CryptoObject").items()}
         sh = get("shadow", ("Combined",), "RGB")
         if sh is not None:
             out["shadow"] = sh.mean(-1)
         return out
+
+
+def cut_mesh(me, co, no, keep):
+    """Remove everything on the camera's side of a standing plane, except what is lower than `keep`. Solid walls are closed again."""
+    b = bmesh.new()
+    b.from_mesh(me)
+    eps = 1e-4
+
+    def everything():
+        return b.verts[:] + b.edges[:] + b.faces[:]
+    v = np.array([p.co for p in b.verts]).reshape(-1, 3)
+    if len(v) and ((v[:, 2] > keep + eps) & ((v - co) @ no > eps)).any():
+        bmesh.ops.bisect_plane(b, geom=everything(), dist=eps, plane_co=(0, 0, keep), plane_no=(0, 0, 1))
+        bmesh.ops.bisect_plane(b, geom=everything(), dist=eps, plane_co=co, plane_no=no)
+        was_open = {e for e in b.edges if len(e.link_faces) < 2}
+        gone = []
+        for f in b.faces:
+            c = f.calc_center_median()
+            if c.z > keep + eps and (np.array(c) - co) @ no > eps:
+                gone.append(f)
+        was_open = {e for e in was_open if e.is_valid}
+        bmesh.ops.delete(b, geom=gone, context="FACES")
+        rim = [e for e in b.edges if len(e.link_faces) == 1 and e not in was_open]
+
+        def stands(p):
+            return abs((np.array(p.co) - co) @ no) < eps * 4
+
+        def lies(p):
+            return abs(p.co.z - keep) < eps * 4
+        up = [e for e in rim if all(stands(p) for p in e.verts) and not all(lies(p) for p in e.verts)]
+        flat = [e for e in rim if all(lies(p) for p in e.verts) and not all(stands(p) for p in e.verts)]
+        ends = {}
+        for e in up:                                               # where the standing cut meets the flat one
+            for p in e.verts:
+                if lies(p):
+                    ends[p] = ends.get(p, 0) + 1
+        side = np.array([-no[1], no[0], 0.])
+        ends = sorted((p for p, k in ends.items() if k == 1), key=lambda p: float(np.array(p.co) @ side))
+        for p, q in zip(ends[::2], ends[1::2]) if len(ends) % 2 == 0 else ():
+            e = b.edges.get((p, q)) or b.edges.new((p, q))
+            up.append(e)
+            flat.append(e)
+        for edges, normal in ((up, no), (flat, (0, 0, 1))):
+            mats = [f.material_index for e in edges for f in e.link_faces]
+            if len(edges) < 3:
+                continue
+            try:
+                new = [g for g in bmesh.ops.triangle_fill(b, edges=edges, normal=normal)["geom"] if isinstance(g, bmesh.types.BMFace)]
+            except RuntimeError:
+                new = []
+            for f in new:
+                f.smooth, f.material_index = False, max(set(mats), key=mats.count) if mats else 0
+    b.to_mesh(me)
+    b.free()
+    me.update()
 
 
 def view_normals(n, view):
