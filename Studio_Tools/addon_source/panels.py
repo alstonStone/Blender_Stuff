@@ -49,6 +49,24 @@ class ST_PT_capture(_Capture, bpy.types.Panel):
                 b.prop(o, "size_custom")
             for n in ("fit", "turn", "tilt", "border"):
                 b.prop(o, n)
+        elif k == "BUILDING":
+            for n in ("make", "turn", "front_depth", "front_height", "collision"):
+                b.prop(o, n)
+        elif k == "GROUND":
+            b.prop(o, "make")
+            if o.make == "TEXTURE":
+                b.prop(o, "edges")
+            if o.make in ("TILES", "PLATFORM"):
+                b.prop(o, "tile")
+            if o.make == "TILES":
+                b.prop(o, "blend")
+                if o.blend:
+                    b.prop(o, "wobble")
+            if o.make == "PLATFORM":
+                b.prop(o, "solid")
+        elif k == "EFFECT":
+            for n in ("glow", "loop", "step", "anchor", "border"):
+                b.prop(o, n)
         else:
             b.prop(o, "turn")
             for n in ("spin_width", "spin_seconds", "spin_fps", "spin_color") if o.make == "SPIN" else ("chunk",):
@@ -56,6 +74,8 @@ class ST_PT_capture(_Capture, bpy.types.Panel):
             if st.view == "SIDE" and o.make == "GAME":
                 for n in ("speed_far", "speed_middle", "speed_near"):
                     b.prop(o, n)
+            if o.make == "GAME":
+                b.prop(o, "collision")
 
 
 class _Part(_Capture):
@@ -104,13 +124,17 @@ class ST_PT_cap_anims(_Part, bpy.types.Panel):
 
 
 class ST_PT_cap_items(_Part, bpy.types.Panel):
-    bl_label, kinds = "What to Capture", ("OBJECT", "ICON")
+    bl_label, kinds = "What to Capture", ("OBJECT", "GROUND", "ICON")
 
     def draw(self, context):
         L, o = self.layout, sprite.options(context.scene)
         L.prop(o, "split", text="")
         if not len(o.items):
             L.label(text="Press Read Model first", icon="INFO")
+            return
+        if kind(context) == "GROUND" and o.make == "TILES" and o.blend:
+            L.prop_search(o, "ground_a", o, "items", icon="TEXTURE")
+            L.prop_search(o, "ground_b", o, "items", icon="TEXTURE")
             return
         if len(o.items) > 1:
             r = L.row(align=True)
@@ -121,6 +145,35 @@ class ST_PT_cap_items(_Part, bpy.types.Panel):
             r = c.row(align=True)
             r.prop(item, "use", text=item.name)
             r.operator("studio.item_show", text="", icon="HIDE_OFF" if i == o.shown else "HIDE_ON", depress=i == o.shown).index = i
+
+
+class ST_PT_cap_building(_Part, bpy.types.Panel):
+    bl_label, kinds = "Parts", ("BUILDING",)
+
+    def draw(self, context):
+        L, o = self.layout, context.scene.studio_building
+        L.row(align=True).prop(o, "list_by", expand=True)
+        if not len(o.places):
+            L.label(text="Press Read Model first", icon="INFO")
+        c = L.column()
+        for i in o.places:
+            r = c.row(align=True)
+            r.label(text=i.name, icon="OUTLINER_COLLECTION" if i.kind == "COLLECTION" else "OBJECT_DATA")
+            r.prop(i, "role", text="")
+
+
+class ST_PT_cap_frames(_Part, bpy.types.Panel):
+    bl_label, kinds = "Frames", ("EFFECT",)
+
+    def draw(self, context):
+        L, o, sc = split(self.layout), context.scene.studio_effect, context.scene
+        L.prop(o, "own_range")
+        c = L.column(align=True)
+        if o.own_range:
+            c.prop(o, "start")
+            c.prop(o, "end")
+        else:
+            L.label(text=f"Timeline: {sc.frame_start} to {sc.frame_end}", icon="TIME")
 
 
 class ST_PT_cap_map(_Part, bpy.types.Panel):
@@ -143,6 +196,8 @@ class ST_PT_cap_map(_Part, bpy.types.Panel):
         c.prop(m, "cut")
         if m.cut:
             c.prop(m, "cut_distance")
+        roles = {i.role for i in m.places}
+        if m.cut or (m.collision and m.make == "GAME" and st.view != "SIDE" and not roles & {"FLOOR", "COLLISION"}):
             c.prop(m, "keep_below")
             c.operator("studio.cut_floor", icon="PIVOT_CURSOR")
 
@@ -188,7 +243,8 @@ class ST_PT_cap_colors(_Part, bpy.types.Panel):
 
 
 SAVES = {"CHARACTER": ("save_tres", "save_normal", "save_map", "save_shadow", "save_frames", "save_gif"),
-         "OBJECT": ("save_scene", "save_normal", "save_map", "save_shadow"), "ICON": ("save_normal",), "MAP": ("save_scene", "save_normal")}
+         "OBJECT": ("save_scene", "save_normal", "save_map", "save_shadow"), "ICON": ("save_normal",), "MAP": ("save_scene", "save_normal"),
+         "BUILDING": ("save_scene", "save_normal"), "GROUND": ("save_scene", "save_normal"), "EFFECT": ("save_scene", "save_gif", "save_frames")}
 
 
 class ST_PT_cap_files(_Part, bpy.types.Panel):
@@ -199,13 +255,14 @@ class ST_PT_cap_files(_Part, bpy.types.Panel):
         L, p, st = split(self.layout), context.scene.studio_sprite, context.scene.studio_style
         o, k = sprite.options(context.scene), p.kind
         spin = k == "MAP" and o.make == "SPIN"
-        if k in ("CHARACTER", "MAP") or o.split == "ONE":
+        if k in ("CHARACTER", "MAP", "BUILDING", "GROUND", "EFFECT") or o.split == "ONE":
             L.prop(p, "sprite_name", text="Name", placeholder=sprite.default_name(context))
         L.prop(o, "folder")
         if spin:
             L.prop(o, "spin_frames")
             return
-        L.prop(p, "background")
+        if k in ("CHARACTER", "OBJECT", "ICON", "MAP"):
+            L.prop(p, "background")
         c = L.column(heading="Also Save")
         for n in SAVES[k]:
             c.prop(o, n)
@@ -213,7 +270,7 @@ class ST_PT_cap_files(_Part, bpy.types.Panel):
             L.prop(o, "shadow_strength")
         if getattr(o, "save_tres", False) or getattr(o, "save_scene", False):
             L.prop(o, "res_folder")
-        if k != "MAP" and any(m.team != "0" for m in p.materials):
+        if k in ("CHARACTER", "OBJECT", "ICON") and any(m.team != "0" for m in p.materials):
             c = L.column(heading="Teams")
             c.prop(o, "save_teams")
             if o.save_teams:
@@ -255,4 +312,4 @@ class ST_PT_cap_go(_Part, bpy.types.Panel):
                         cur = f"{cur} {wd}".strip()
 
 
-CLASSES = (ST_PT_capture, ST_PT_cap_model, ST_PT_cap_anims, ST_PT_cap_items, ST_PT_cap_map, ST_PT_cap_colors, ST_PT_cap_files, ST_PT_cap_go)
+CLASSES = (ST_PT_capture, ST_PT_cap_model, ST_PT_cap_anims, ST_PT_cap_items, ST_PT_cap_building, ST_PT_cap_frames, ST_PT_cap_map, ST_PT_cap_colors, ST_PT_cap_files, ST_PT_cap_go)

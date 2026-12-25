@@ -6,6 +6,7 @@ import shutil
 import tempfile
 import bmesh
 import bpy
+import mathutils
 import numpy as np
 from . import exr, pixels
 
@@ -33,6 +34,19 @@ def free_memory():
 
 
 # ---------------------------------------------------------------- which objects
+def drawn(view_layer):
+    """Every object that takes part in a render, lights included. Objects in switched-off collections don't."""
+    out = set()
+
+    def walk(lc):
+        if not (lc.exclude or lc.collection.hide_render):
+            out.update(lc.collection.objects)
+            for c in lc.children:
+                walk(c)
+    walk(view_layer.layer_collection)
+    return out
+
+
 def visible_objects(scene, view_layer, collection=None):
     """Objects that would be rendered, without cameras and lights."""
     out = []
@@ -186,6 +200,18 @@ def bare(o):
     return not len(o.material_slots) or any(s.material is None for s in o.material_slots)
 
 
+def smoky(o):
+    """Is this drawn as smoke or fire instead of a surface?"""
+    if o.type == "VOLUME" or any(m.type == "FLUID" for m in o.modifiers):
+        return True
+    for s in o.material_slots:
+        t = s.material and s.material.node_tree
+        out = t and (t.get_output_node("ALL") or t.get_output_node("CYCLES"))
+        if out and out.inputs["Volume"].is_linked:
+            return True
+    return False
+
+
 def used_materials(objs):
     out = []
 
@@ -246,6 +272,34 @@ def world_points(tmp, objs):
     return np.concatenate(out) if out else np.empty((0, 3))
 
 
+def world_meshes(tmp, objs):
+    """[(points, triangles)] of everything visible, including instances. Smoke and point clouds count as the box around them."""
+    dg, keep, out = tmp.view_layers[0].depsgraph, set(objs), []
+    dg.update()
+    for inst in dg.object_instances:
+        o = inst.object
+        owner = inst.parent.original if inst.is_instance and inst.parent else o.original
+        if owner not in keep or o.type not in GEO:
+            continue
+        m, tri = np.array(inst.matrix_world), None
+        try:
+            me = o.to_mesh() if o.type != "VOLUME" else None
+        except RuntimeError:
+            me = None
+        if me and len(me.vertices):
+            v = np.empty(len(me.vertices) * 3, np.float32)
+            me.vertices.foreach_get("co", v)
+            me.calc_loop_triangles()
+            tri = np.empty(len(me.loop_triangles) * 3, np.int32)
+            me.loop_triangles.foreach_get("vertices", tri)
+            v, tri = v.reshape(-1, 3), tri.reshape(-1, 3)
+            o.to_mesh_clear()
+        if tri is None or not len(tri):
+            v, tri = np.array(o.bound_box, float), np.array([[a, b, c] for a in range(8) for b in range(a + 1, 8) for c in range(b + 1, 8)])
+        out.append((v @ m[:3, :3].T + m[:3, 3], tri))
+    return out
+
+
 def root_points(tmp, objs, more=()):
     """Positions that may carry a model's travel: the main object, and bones without a parent."""
     dg, out = tmp.view_layers[0].depsgraph, []
@@ -287,8 +341,9 @@ class Studio:
         cfg, smooth = self.cfg, self.cfg["look"]["look_type"] == "SMOOTH"
         t = self.scene = self.src.copy()
         t.name = "Studio Tools Capture"
+        seen = drawn(self.layer)
         for o in t.objects:                                     # hide what isn't part of the model, and all lights
-            if o not in self.objs and not o.hide_render:
+            if o not in self.objs and o in seen and not o.hide_render:    # the rest may be what particles are made of
                 self.hidden.append(o)
                 o.hide_render = True
         data = t.view_layers.get(self.layer.name) or t.view_layers[0]
@@ -326,6 +381,8 @@ class Studio:
         # clay light is captured without ambient light, which is added exactly afterwards
         soft = smooth or cfg["softness"] > 0
         n = max(4, cfg["samples"] // SUPER ** 2 * 2) if smooth else max(1, cfg["samples"] // 8) if soft else 1
+        if cfg["has_volume"]:
+            n = max(n, 4)
         if cfg["renderer"] == "CYCLES":
             r.engine = "CYCLES"
             c = t.cycles
@@ -338,6 +395,8 @@ class Studio:
         else:
             r.engine = "BLENDER_EEVEE"
             t.eevee.taa_render_samples = max(n, 1 if smooth else 4)
+            if cfg["has_volume"]:
+                t.eevee.volumetric_tile_size, t.eevee.volumetric_samples = "2", 128
             r.filter_size = 1.0 if smooth else .01
 
         w = self._keep(bpy.data.worlds.new("ST World"))
@@ -362,6 +421,8 @@ class Studio:
             l = self._keep(bpy.data.lights.new("ST " + name, "SUN"))
             l.energy, l.use_shadow = power, shadow
             l.angle = math.radians(cfg["softness"]) if shadow else 0
+            if hasattr(l, "shadow_maximum_resolution"):             # EEVEE: the sharpest shadow edges it can make
+                l.shadow_maximum_resolution, l.shadow_filter_radius = 1e-5, 0 if cfg["softness"] <= 0 else 1
             l.color = cfg["sun_color"] if shadow else (1, 1, 1)
             o = self._keep(bpy.data.objects.new("ST " + name, l))
             t.collection.objects.link(o)
@@ -378,9 +439,20 @@ class Studio:
             d.inputs["Color"].default_value = (1, 1, 1, 1)
             nt.links.new(d.outputs[0], o.inputs["Surface"])
         self.cuts = None
-        if cfg.get("cut"):
+        if cfg.get("cut") or cfg.get("copies"):
             self.cuts = self._keep(bpy.data.collections.new("ST Cut"))
             t.collection.children.link(self.cuts)
+        if cfg.get("copies"):                                     # neighbours all around, so details and shadows run on across the edge
+            whole = self._keep(bpy.data.collections.new("ST Copies"))
+            for o in self.objs:
+                whole.objects.link(o)
+            dx, dy, dz = cfg["copies"]
+            for k, (i, j) in enumerate(((i, j) for i in (-1, 0, 1) for j in (-1, 0, 1) if i or j), 1):
+                e = self._keep(bpy.data.objects.new("ST Copy", None))
+                e.instance_type, e.instance_collection, e.location = "COLLECTION", whole, (i * dx, j * dy, j * dz)
+                # bricks that cross the edge exist twice. A hair of distance keeps them from casting shadows on each other
+                e.location = e.location + mathutils.Vector((k * 2e-5, k * (1e-4 if dz else 2e-5), k * (2e-5 if dz else -1e-4)))
+                self.cuts.objects.link(e)
         if not smooth:
             v = t.view_layers.new("light")
             v.material_override = self.clay

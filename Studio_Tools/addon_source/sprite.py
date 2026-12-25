@@ -40,10 +40,14 @@ TEAM = [("0", "Not a Team Part", "This part keeps its color for every team")] + 
     (str(i + 1), f"{n} Team Color", ("This part takes each team's main color. Use this for most team parts, such as clothes" if i == 0 else
                                      f"This part takes each team's {n.lower()} color, such as a trim. Set those colors in the Style tab"))
     for i, n in enumerate(NTH)]
-KINDS = [("CHARACTER", "Character or Vehicle", "Things that move: people, animals, cars, ships. Directions, animations and team colors"),
-         ("OBJECT", "Object", "Things that stand still: trees, crates, statues. Makes a finished Godot scene with a collision shape for each one"),
-         ("MAP", "Map or Arena", "Large places, captured in small pieces, so the size doesn't matter. Also scrolling layers, and a spin video for social media"),
-         ("ICON", "Icon or UI", "Small square pictures for inventories, shops and menus")]
+# The numbers at the end are stored in .blend files. New choices get new numbers.
+KINDS = [("CHARACTER", "Character or Vehicle", "Things that move: people, animals, cars, ships. Directions, animations and team colors", 0),
+         ("OBJECT", "Object", "Things that stand still: trees, crates, statues. Makes a finished Godot scene with a collision shape for each one", 1),
+         ("BUILDING", "Building or Room", "Places with walls that players walk into. The roof and front walls fade away when a player goes inside", 4),
+         ("MAP", "Map or Arena", "Large places, captured in small pieces, so the size doesn't matter. Also scrolling layers, and a spin video for social media", 2),
+         ("GROUND", "Ground or Tiles", "Repeating ground such as grass, flat details such as puddles, and tiles for Godot's TileMapLayer", 5),
+         ("ICON", "Icon or UI", "Small square pictures for inventories, shops and menus", 3),
+         ("EFFECT", "Effect", "Fire, smoke, magic and other short animations that look the same from every side", 6)]
 PIECE = 512                                                     # largest part rendered at once, in final pixels
 BACKS = [("TRANSPARENT", "Transparent", "Only the model is visible. Use this for almost everything"),
          ("BLACK", "Black", "For glowing effects. In Godot, set the material's Blend Mode to Add"),
@@ -179,7 +183,8 @@ def objects(context):
     return capture.visible_objects(context.scene, context.view_layer, p.source)
 
 
-GROUPS = {"CHARACTER": lambda sc: sc.studio_sprite, "OBJECT": lambda sc: sc.studio_object, "MAP": lambda sc: sc.studio_map, "ICON": lambda sc: sc.studio_icon}
+GROUPS = {"CHARACTER": lambda sc: sc.studio_sprite, "OBJECT": lambda sc: sc.studio_object, "MAP": lambda sc: sc.studio_map, "ICON": lambda sc: sc.studio_icon,
+          "BUILDING": lambda sc: sc.studio_building, "GROUND": lambda sc: sc.studio_ground, "EFFECT": lambda sc: sc.studio_effect}
 
 
 def options(scene):
@@ -272,13 +277,20 @@ class Setup:
         self.scene, self.st, self.p, self.kind, self.o = sc, st, p, p.kind, options(sc)
         everything = refresh(context) if objs is None else objs
         self.objs = everything
-        self.team, self.border = 0, getattr(self.o, "border", 0)
+        self.team, self.border, self.step = 0, getattr(self.o, "border", 0), getattr(self.o, "step", 1)
+        self.back = p.background if p.kind in ("CHARACTER", "OBJECT", "MAP", "ICON") else "BRIGHTNESS" if p.kind == "EFFECT" and self.o.glow else "TRANSPARENT"
         if not any(o.type in capture.GEO or o.instance_type == "COLLECTION" for o in self.objs):
             raise Problem("Nothing to capture. Open or import a model, and check that it isn't hidden from renders")
         self.anims = [a for a in p.animations if a.enabled] if self.kind == "CHARACTER" else []
         self.side = st.view == "SIDE" and self.kind == "CHARACTER"       # only characters are turned to face right
         self.look = style.look_values(st, self.o.look or None)
         self.look["blend"] = int(self.look["bands"]) < 0
+        if self.kind == "GROUND" and (self.o.make != "PLATFORM" or self.look["look_type"] == "SMOOTH"):
+            self.look["outer"] = False                                    # an outline would show at every edge
+        if self.kind == "EFFECT" and any(capture.smoky(x) for x in self.objs):
+            self.look["outer"] = False                                    # smoke has no edge to draw a line around
+        if self.kind == "EFFECT" and self.o.glow:
+            self.look["lines"] = self.look["outer"] = False               # dark lines would be holes in the light
         self.look["bands"], self.look["dark"] = max(int(self.look["bands"]), 0), style.dark(st)
         self.smooth = self.look["look_type"] == "SMOOTH"
         skipped = set(p.skipped.split("\n"))
@@ -293,7 +305,7 @@ class Setup:
         else:
             self.look["dark"] = tuple(int(v) for v in pixels.FALLBACK_DARK)
         n = 1 if self.side else int(getattr(self.o, "count", "1"))
-        if self.kind in ("MAP", "ICON"):
+        if self.kind in ("MAP", "ICON", "BUILDING"):
             self.dirs = [("front", "S", float(self.o.turn))]
         elif self.side:
             self.dirs = [("right", "E", 90.0)] + ([("left", "W", 270.0)] if p.sides == "BOTH" else [])
@@ -303,7 +315,9 @@ class Setup:
                 a = i * 360 / n
                 name = f"{a:06.2f}" if n > 16 else DIRS16[int(round(a / 22.5)) % 16]
                 self.dirs.append((name, name, a))
-        self.volumes = any(o.type == "VOLUME" or any(m.type == "FLUID" for m in o.modifiers) for o in self.objs)
+        self.volumes = any(capture.smoky(o) for o in self.objs)
+        self.glow = self.kind == "EFFECT" and self.o.glow
+        self.front_on = False                                             # platform tiles are always seen straight from the side
         elev, turn = style.sun(st)
         self.level = st.view == "SIDE" and style.tilt(st) < 1             # the ground is only a line
         self.shadow = getattr(self.o, "save_shadow", False) and not self.level
@@ -321,6 +335,7 @@ class Setup:
                 self.sources[item.name] = item, bpy.data.materials.get(item.name)
         self.mats = {k: self.resolve(*v) for k, v in self.sources.items()}
         mine = {m.name for m in capture.used_materials(self.objs)} | {("object", o.name) for o in self.objs}
+        self.smoke = {m.name for o in self.objs if capture.smoky(o) for m in capture.used_materials([o])}
         self.has_team = any(m["team"] for k, m in self.mats.items() if k in mine)
         self.grow = self.look["thickness"] if self.look["outline"] != "NONE" and self.look["outer"] else 0
         self.notes = []
@@ -382,6 +397,8 @@ class Setup:
         for i, n in names.items():
             if i == "by object":
                 continue
+            if n in self.smoke:
+                continue
             if n in self.mats:
                 out[i] = self.mats[n]
             elif n == "default_surface" or n not in ("default_volume",):
@@ -392,6 +409,8 @@ class Setup:
     def view(self, angle, ppm=None):
         if self.kind == "ICON":
             return capture.View(self.o.tilt, False, ppm or self.ppm, angle)
+        if self.front_on:
+            return capture.View(0, False, ppm or self.ppm, angle)
         return capture.View(style.tilt(self.st), style.square(self.st), ppm or self.ppm, angle)
 
     def prepare(self, studio):
@@ -427,7 +446,7 @@ class Setup:
 
     def frames(self, a):
         s, e = int(round(a.start)), int(round(a.end))
-        return [s] if a.kind == "STATIC" or e <= s else list(range(s, e + 1, self.p.step))
+        return [s] if a.kind == "STATIC" or e <= s else list(range(s, e + 1, self.step))
 
     def measure(self, studio, swap, anims):
         """Goes through every frame once. Fills self.jobs and the frame size."""
@@ -450,6 +469,9 @@ class Setup:
                 for t, r in zip(tracks, roots):
                     t.append(r)
                 yield f"Measuring {a.name}"
+            if self.kind == "EFFECT" and any(len(c) for c in cloud):         # sparks may not exist in every frame
+                full = next(c for c in cloud if len(c))
+                cloud = [c if len(c) else full for c in cloud]
             if any(len(c) == 0 for c in cloud):
                 raise Problem(f"The model disappears during '{a.name}'. Check its frame range")
             travel = np.zeros(3)
@@ -458,7 +480,7 @@ class Setup:
                 travel[2] = 0
             far = float(np.linalg.norm(travel)) > .12 * self.tall
             move = np.zeros((len(cloud), 3))
-            if far and self.p.motion == "PLACE":
+            if far and getattr(self.o, "motion", "KEEP") == "PLACE":
                 times = np.array((fr + [last])[:len(cloud)], float)
                 along = travel / np.linalg.norm(travel)
                 gone = np.linalg.norm(travel) * (times - times[0]) / max(times[-1] - times[0], 1)
@@ -470,7 +492,7 @@ class Setup:
                 move = gone[:, None] * along
             elif far and a.kind == "ACTION":
                 self.notes.append(f"! '{a.name}' travels {np.linalg.norm(travel):.2f} m. Set Movement to Keep In Place if your game moves the character")
-            if a.loop == "LOOP" and len(fr) > 2 and fr[-1] == last and len(cloud[0]) == len(cloud[len(fr) - 1]):
+            if a.loop == "LOOP" and self.kind != "EFFECT" and len(fr) > 2 and fr[-1] == last and len(cloud[0]) == len(cloud[len(fr) - 1]):
                 gap = np.abs(cloud[len(fr) - 1] - move[len(fr) - 1] - cloud[0]).max()
                 if gap < .01 * self.tall:
                     fr = fr[:-1]
@@ -524,8 +546,24 @@ class Setup:
     def settle(self, raw, view, seen=None):
         """The slow half: one value per pixel. Doesn't depend on any color choice, so previews can reuse it."""
         raw, names = self.parts(raw)
+        soft = None
+        if self.kind == "EFFECT":
+            light = np.clip(pixels.to_srgb(raw["combined"].max(-1)), 0, 1)    # pure light, such as a flame, has no surface of its own
+            soft = light if self.glow else np.maximum(np.clip(raw["alpha"], 0, 1), light * (raw["alpha"] < .01))
+            raw = {**raw, "alpha": soft}
+            if not self.smooth:
+                part = pixels._cells(soft, self.super).mean(-1) >= (.08 if self.glow else .15)
+                raw["alpha"] = part.repeat(self.super, 0).repeat(self.super, 1).astype(np.float32)
         q = pixels.reduce({k: raw[k] for k in ("alpha", "mat", "obj", "light", "base", "normal", "depth", "combined")}, self.super, seen)
         q["n"] = capture.view_normals(q["n"], view)
+        if soft is not None:
+            thin = pixels._cells(soft, self.super).mean(-1)
+            if self.volumes and not self.smooth:                              # smoke is grainy, so even it out a little
+                fog = {i for i, n in names.items() if n in self.smoke or n == "default_volume"} | {0}
+                m = q["a"] & np.isin(q["mat"], list(fog))
+                q["comb"], thin = np.where(m[..., None], pixels.calm(q["comb"], m), q["comb"]), np.where(m, pixels.calm(thin, m), thin)
+            if not self.glow:
+                q["soft"] = thin
         if "shadow" in raw:
             q["shadow"] = pixels._cells(raw["shadow"], self.super).mean(-1)
         return q, names, {k: raw[k] for k in ("combined", "alpha", "mat", "base")} if self.smooth else None
@@ -592,7 +630,7 @@ class Setup:
             got = pixels.compose_smooth(q, self.look, self.palette, self.ppm)
         else:
             got = pixels.compose(q, q["x"], q["tint"], q["f"], q["ids"], self.look, self.palette, self.ppm)
-        return (pixels.background(got[0], self.p.background),) + got[1:]
+        return (pixels.background(got[0], self.back),) + got[1:]
 
     def shadow_picture(self, q):
         v = q["shadow"]
@@ -678,7 +716,7 @@ def report(S):
     n = len(style.all_colors(st))
     if n > int(st.color_limit):
         S.notes.append(f"! Your palette has {n} colors, over your limit of {st.color_limit}")
-    if S.p.save_shadow and not S.shadow:
+    if getattr(S.o, "save_shadow", False) and not S.shadow:
         S.notes.append("! A level Side View can't see the ground, so there is no ground shadow")
     p.info = "\n".join(out + S.notes)
 
@@ -735,11 +773,12 @@ def shoot_preview(context, S):
 def paint(S, shot):
     """Color a capture with the settings chosen now. Returns one or more pictures."""
     out = []
-    S.team = 0 if S.kind == "MAP" else min(S.p.show_team, len(S.st.teams) - 1)
+    S.team = 0 if S.kind in ("MAP", "BUILDING", "GROUND") else min(S.p.show_team, len(S.st.teams) - 1)
     S.mats = {k: S.resolve(*S.sources[k]) for k in S.mats}
     for part in shot["parts"]:
         S.super, S.ppm = part["super"], part["ppm"]
-        out.append((S.color(S.shade(part["ready"], (-part["box"][1] % 4, part["box"][0] % 4) if S.kind == "MAP" else None))[0], part["label"]))
+        img = S.color(S.shade(part["ready"], (-part["box"][1] % 4, part["box"][0] % 4) if S.kind in ("MAP", "GROUND") else None))[0]
+        out.append((part["after"](img) if part.get("after") else img, part["label"]))
     return out
 
 
@@ -825,10 +864,17 @@ def in_team(S, img, tmap, ramps):
 
 
 def job_render(context):
-    S = Setup(context)
+    yield from render_sheets(context, Setup(context))
+
+
+def render_sheets(context, S):
+    """Every frame of every animation, as sheets. Used by characters and effects."""
     if not S.anims:
         raise Problem("Tick at least one animation to capture")
-    p, st = S.p, S.st
+    p, st, effect = S.p, S.st, S.kind == "EFFECT"
+
+    def wants(k):
+        return getattr(S.o, k, False)
     name, base = default_name(context), base_folder(context)
     os.makedirs(base, exist_ok=True)
     swap = capture.Actions(S.objs)
@@ -847,7 +893,7 @@ def job_render(context):
             limit, (w, h) = int(st.max_size), S.box[2:]
             total, done = sum(len(j["frames"]) for j in S.jobs) * len(S.dirs), 0
             S.check_size(w, h, max(len(j["frames"]) for j in S.jobs) * len(S.dirs), "One frame")
-            for j in S.jobs:                                      # find size problems before the long part
+            for j in S.jobs if not effect else ():                # find size problems before the long part
                 j["pages"] = output.layout(len(S.dirs), len(j["frames"]), w, h, limit)
                 if S.shadow:
                     j["spages"] = output.layout(len(S.dirs), len(j["frames"]), *S.shadow_box[2:], limit)
@@ -882,11 +928,15 @@ def job_render(context):
                             finish(k, i, q)
                         done += 1
                         yield done / total, f"{a.name}: picture {done} of {total}, about {clock((time.time() - started) / done * (total - done))} left"
-                fname = style.safe(f"{name}_{a.name}").replace(" ", "_")
+                if effect:                                        # smoke is measured by its box, so keep only what can be seen
+                    trim(S, cells, normals, maps)
+                    w, h = S.box[2:]
+                    canvas, j["pages"] = S.box, output.layout(1, nf, w, h, limit)
+                fname = style.safe(name if effect else f"{name}_{a.name}").replace(" ", "_")
                 while fname.lower() in used:
                     fname += "_2"
                 used.add(fname.lower())
-                fps = S.scene.render.fps / S.scene.render.fps_base / p.step
+                fps = S.scene.render.fps / S.scene.render.fps_base / S.step
                 yield done / total, f"{a.name}: saving"
 
                 def sheets(kind, data, pages, fw, fh):
@@ -910,9 +960,9 @@ def job_render(context):
                     "loop": a.loop != "ONCE", "loop_mode": a.loop.lower(), "frame_width": w, "frame_height": h,
                     "pages": [{"sheet": s, "first_direction": q["first"], "direction_count": q["count"], "hframes": q["columns"], "vframes": q["rows"]}
                               for s, q in zip(names, pages)]}
-                if p.save_normal:
+                if wants("save_normal"):
                     m["normal_sheets"] = sheets("_normal", normals, pages, w, h)
-                if S.has_team and p.save_map:
+                if S.has_team and wants("save_map"):
                     m["team_map_sheets"] = sheets("_teammap", maps, pages, w, h)
                 if by_team:
                     m["team_sheets"] = by_team
@@ -920,11 +970,11 @@ def job_render(context):
                     sp = j["spages"]
                     m["shadow_sheets"] = sheets("_shadow", shadows, sp, *S.shadow_box[2:])
                     m["shadow_hframes"], m["shadow_vframes"] = sp[0]["columns"], sp[0]["rows"]
-                if p.save_frames:
+                if wants("save_frames"):
                     for k, d in enumerate(S.dirs):
                         for i in range(nf):
                             output.png(os.path.join(base, "frames", fname, f"{fname}_{d[1]}_{i:03d}.png"), cells[k][i])
-                if p.save_gif:
+                if wants("save_gif"):
                     show_dirs = range(0, len(S.dirs), max(1, len(S.dirs) // 8))
                     z = max(1, min(4, 200 // max(w, h)))
                     big = [np.concatenate([np.concatenate([cells[k][i] for k in list(show_dirs)[r:r + 4]] + [np.zeros((h, w * (4 - len(list(show_dirs)[r:r + 4])), 4), np.uint8)]
@@ -936,14 +986,32 @@ def job_render(context):
                 show(context, [(cells[0][0], "")], f"{a.name}_{S.dirs[0][0]}_{int(j['frames'][0]):03d}")
     finally:
         swap.restore()
-    if p.lock:
+    if p.lock and not effect:
         p.locked = S.keep
     write_data(S, name, base, meta, godot, files)
     p.seconds = (time.time() - started) / max(done, 1)
-    if clipped:
+    if clipped and not effect:
         S.notes.append("! Part of the model touched the edge of the frame. Raise Border if something looks cut off")
     report(S)
     p.info = f"Finished in {clock(time.time() - started)}\nSaved in {base}\n" + p.info
+
+
+def trim(S, *grids):
+    """Cut every frame down to the pixels that are used in at least one of them."""
+    seen = np.any([c[..., 3] > 0 for row in grids[0] for c in row], 0)
+    if not seen.any():
+        raise Problem("The effect is empty in every frame. Check the frame range, that it is baked, and that it isn't hidden from renders")
+    ys, xs = np.nonzero(seen)
+    y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+    l, t, w, h = S.box
+    b = S.border
+    y0, y1, x0, x1 = max(y0 - b, 0), min(y1 + b, h), max(x0 - b, 0), min(x1 + b, w)
+    x1, y1 = (x1 if (x1 - x0) % 2 == 0 or x1 == w else x1 + 1), (y1 if (y1 - y0) % 2 == 0 or y1 == h else y1 + 1)
+    for g in grids:
+        for row in g:
+            for i, c in enumerate(row):
+                row[i] = c[y0:y1, x0:x1].copy()
+    S.box = int(l + x0), int(t - y0), int(x1 - x0), int(y1 - y0)
 
 
 def write_data(S, name, base, meta, godot, files):
@@ -951,7 +1019,7 @@ def write_data(S, name, base, meta, godot, files):
     l, t, w, h = S.box
     tilt = style.tilt(st)
     ground = 1.0 if style.square(st) else math.sin(math.radians(tilt))
-    data = {"format": "studio_sprite", "version": 1, "tool": "Studio Tools 3.2", "name": name, "view": st.view.lower(),
+    data = {"format": "studio_sprite", "version": 1, "tool": output.TOOL, "name": name, "view": st.view.lower(),
             "pixels_per_meter": round(S.ppm if p.height == 0 else style.ppm(st), 4), "camera_tilt_degrees": round(tilt, 3), "floor_shape": st.floor_shape,
             "look": S.o.look or st.look_name, "blended_shades": bool(S.look["blend"] and not S.smooth), "directions": len(S.dirs), "directions_row_order": [d[1] for d in S.dirs], "direction_names": [d[0] for d in S.dirs],
             "direction_angles_degrees": [d[2] for d in S.dirs], "ground_scale_y": round(ground, 6), "frame_width": w, "frame_height": h,
@@ -966,7 +1034,7 @@ def write_data(S, name, base, meta, godot, files):
         secs = style.sections_dict(st)
         data["team_colors"] = {"per_character": st.team_slots, "map": "red = team color number, green = shade from dark (0) to light (255), blue = how much of the pixel is team color",
                                "teams": {q.name: [[palette_io.to_hex(c) for c in secs.get(x.ramp, [])] for x in q.picks[:st.team_slots]] for q in st.teams}}
-    if p.save_tres:
+    if getattr(S.o, "save_tres", False) or getattr(S.o, "save_scene", False):
         res = godot_folder(S, base, name)
         teams = list(godot[0][6])
         for t in teams or [None]:
@@ -976,6 +1044,9 @@ def write_data(S, name, base, meta, godot, files):
             if t:
                 data.setdefault("team_spriteframes", {})[t] = file
             data.setdefault("spriteframes", file)
+        if S.kind == "EFFECT":
+            data["scene"] = f"{name}.tscn"
+            output.effect_scene(os.path.join(base, data["scene"]), res, name, data["spriteframes"], data["offset"], S.glow, not S.smooth)
     if S.box and any(data["offset"]):
         S.notes.append(f"In Godot, set the sprite's Offset to x {data['offset'][0]:g}, y {data['offset'][1]:g}")
     data["files"] = {f: output.digest(os.path.join(base, f)) for f in files}

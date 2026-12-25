@@ -290,6 +290,7 @@ def P(kind, name, tip, **k):
 class ST_Style(bpy.types.PropertyGroup):
     ready: BoolProperty()
     dirty: BoolProperty()
+    made: StringProperty()
     path: StringProperty()
     stamp: StringProperty()
     palette_file: StringProperty()
@@ -340,7 +341,7 @@ class ST_Style(bpy.types.PropertyGroup):
                   "2 = also a second color, such as trim. This isn't the number of teams", default=2, min=1, max=MAX_TEAM, update=_on_slots)
     teams: CollectionProperty(type=ST_Team)
 
-    renderer: P(EnumProperty, "Renderer", "The Blender renderer every tool uses", items=RENDERERS, default="CYCLES")
+    renderer: P(EnumProperty, "Renderer", "The Blender renderer every tool uses", items=RENDERERS, default="EEVEE")
     samples: P(IntProperty, "Quality", "Used by the Smooth look and by soft shadows. Higher = less grain, but slower", default=64, min=1, max=4096)
     max_size: P(EnumProperty, "Largest Picture", "Bigger sheets are split into several pictures", items=SIZES, default="4096")
 
@@ -513,7 +514,9 @@ def ensure(scene):
             for n in SECTIONS:
                 st.sections.add().name = n
         fit_teams(st)
-        st.ready = True
+        if st.ready and not st.made and not st.is_property_set("renderer"):
+            st.renderer = "CYCLES"                                     # what this style used before version 3.3 changed the default
+        st.ready, st.made = True, "3.3"
         for fn in SLOTS:
             fn(scene)
 
@@ -522,6 +525,8 @@ def from_dict(scene, d, folder=""):
     st = scene.studio_style
     with quiet():
         old = int(d.get("version", 1)) < 2
+        if "renderer" not in d:
+            st.renderer = "CYCLES"                                     # files from before the choice existed
         if old:
             for key, attr in OLD.items():
                 assign(st, attr, d.get(key))

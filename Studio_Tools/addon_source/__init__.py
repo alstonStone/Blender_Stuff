@@ -1,10 +1,10 @@
 """Studio Tools: turn 3D models into 2D game art with one shared style."""
 import bpy
-from . import exr, kinds, live, output, palette, palette_io, panels, pixels, sprite, style, style_ui, ui  # noqa: F401
+from . import building, effect, exr, ground, kinds, live, output, palette, palette_io, panels, pixels, shapes, sprite, style, style_ui, ui  # noqa: F401
 
-MODULES = (style, ui, style_ui, palette, sprite, kinds, panels, live)
+MODULES = (style, ui, style_ui, palette, sprite, kinds, building, ground, effect, panels, live)
 GROUPS = (("studio_style", style.ST_Style), ("studio_sprite", sprite.ST_Sprite), ("studio_object", kinds.ST_Object), ("studio_icon", kinds.ST_Icon),
-          ("studio_map", kinds.ST_Map))
+          ("studio_map", kinds.ST_Map), ("studio_building", building.ST_Building), ("studio_ground", ground.ST_Ground), ("studio_effect", effect.ST_Effect))
 
 
 @bpy.app.handlers.persistent

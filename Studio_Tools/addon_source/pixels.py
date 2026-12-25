@@ -169,6 +169,20 @@ def steady(a, b, c, ma, mb, mc):
     return np.where(m, a, b)
 
 
+def calm(x, m):
+    """The average of every pixel and its neighbours, using only pixels inside the mask."""
+    w = m.astype(float)
+    v = x * (w[..., None] if x.ndim == 3 else w)
+    total, count = v.copy(), w.copy()
+    for a, b in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):
+        p = np.pad(v, ((1, 1), (1, 1)) + ((0, 0),) * (x.ndim - 2))
+        k = np.pad(w, 1)
+        h, z = m.shape
+        total += p[1 + a:1 + a + h, 1 + b:1 + b + z]
+        count += k[1 + a:1 + a + h, 1 + b:1 + b + z]
+    return total / np.maximum(count[..., None] if x.ndim == 3 else count, 1)
+
+
 def inner_lines(q, ppm):
     line = np.zeros_like(q["a"])
     for p, d, a in zip(neighbours(q["part"]), neighbours(q["d"]), neighbours(q["a"])):
@@ -197,7 +211,12 @@ def compose(q, x, tint, f, mats, look, palette, ppm):
         m = a & (q["mat"] == mid)
         info = mats.get(int(mid))
         if info is None:                                               # smoke, fire: use the rendered color
-            rgb[m] = to_srgb(q["comb"][m]) * 255
+            c = q["comb"][m] / np.maximum(q["soft"][m], .02)[:, None] if "soft" in q else q["comb"][m]
+            c = np.clip(to_srgb(c), 0, 1) * 255
+            if len(palette) and look["recolor"] != "ORIGINAL":
+                pal = np.asarray(look["one_ramp"] if look["recolor"] == "ONE_RAMP" else palette, float)
+                c = pal[nearest(c, pal)]
+            rgb[m] = c
             continue
         lx = np.full(m.sum(), 1.0) if info["glow"] else x[m]
         base = to_srgb(q["base"][m]) * 255 if info["textured"] else np.tile(np.asarray(info["base"], float), (m.sum(), 1))
@@ -277,6 +296,9 @@ def compose(q, x, tint, f, mats, look, palette, ppm):
             pos[new] = edge_pos[new]
             solid |= new
     al = solid * 255.
+    if "soft" in q:                                                    # thin smoke is see-through, in four clean steps
+        m = a & np.isin(q["mat"], [i for i in np.unique(q["mat"]) if int(i) not in mats])
+        al[m] = np.ceil(np.clip(q["soft"][m], .01, 1) * 4) / 4 * 255
     nm = np.where(solid[..., None], normal * .5 + .5, [.5, .5, 1]) * 255
     cm = np.dstack([team, pos * 255 * (team > 0), (team > 0) * 255., al])
     return tuple(np.rint(np.clip(np.dstack(v), 0, 255)).astype(np.uint8) for v in ((rgb, al), (nm, al), (cm,)))

@@ -23,13 +23,15 @@ def render_key(sc):
     p, o = sc.studio_sprite, sprite.options(sc)
     out = [p.kind, p.source.name if p.source else "", p.color_by]
     for k in ("count", "sides", "anchor", "border", "split", "shown", "size_choice", "size_custom", "fit", "turn", "tilt", "cut", "cut_distance",
-              "keep_below", "make", "list_by"):
+              "keep_below", "make", "list_by", "front_depth", "front_height", "edges", "tile", "blend", "wobble", "ground_a", "ground_b", "glow"):
         v = getattr(o, k, None)
         out.append(round(v, 4) if isinstance(v, float) else v)
     if p.kind == "CHARACTER":
         out += [round(p.height, 4), [round(v, 4) for v in p.offset], [a.name for a in p.animations if a.enabled]]
     if p.kind in ("CHARACTER", "OBJECT"):
         out.append(p.view_dir)
+    if p.kind == "BUILDING":
+        out += [(i.name, i.role) for i in o.places]
     if p.kind == "MAP":
         out += [(i.name, i.role, i.layer) for i in o.places] + [[round(v, 2) for v in sc.cursor.location]]
     return out
@@ -136,7 +138,7 @@ class _Preview:
             r.operator("studio.sprite_preview", text="", icon="FILE_REFRESH")
         if p.kind in ("CHARACTER", "OBJECT"):
             L.prop(p, "view_dir")
-        if p.kind != "MAP" and any(m.team != "0" for m in p.materials) and len(st.teams):
+        if p.kind in ("CHARACTER", "OBJECT", "ICON", "EFFECT") and any(m.team != "0" for m in p.materials) and len(st.teams):
             r = L.row(align=True)
             r.label(text="Show Team")
             r.menu("ST_MT_show_team", text=st.teams[min(p.show_team, len(st.teams) - 1)].name, icon="COMMUNITY")

@@ -6,6 +6,7 @@ import struct
 import zlib
 import numpy as np
 
+TOOL = "Studio Tools 3.3"
 LOOPS = {"ONCE": 0, "LOOP": 1, "PINGPONG": 2}
 
 
@@ -141,6 +142,16 @@ class Scene:
                         f'normal_texture = ExtResource("{ids[1]}")\n')
         return f'SubResource("t{len(self.sub)}")'
 
+    def script(self, code):
+        self.sub.append('[sub_resource type="GDScript" id="code"]\nscript/source = "' + code.replace("\\", "\\\\").replace('"', '\\"') + '"\n')
+        return 'SubResource("code")'
+
+    def shapes(self, parent, polygons):
+        """[(points, 'solid' or 'edge')]"""
+        for i, (pts, kind) in enumerate(polygons):
+            self.node(f"Shape{i + 1}", "CollisionPolygon2D", parent, polygon="PackedVector2Array(" + ", ".join(f"{x}, {y}" for x, y in pts) + ")",
+                      **({"build_mode": 1} if kind == "edge" else {}))
+
     def node(self, name, kind, parent=None, **props):
         at = f' parent="{parent}"' if parent else ""
         self.nodes.append(_line(f'[node name="{name}" type="{kind}"{at}]', **props))
@@ -166,7 +177,7 @@ def object_scene(path, res, name, view, offset, crisp):
     s.save(path)
 
 
-def map_scene(path, res, name, layers, crisp, side):
+def map_scene(path, res, name, layers, crisp, side, walls=()):
     """Every picture of a map in its place. Layers that scroll at another speed use Godot's Parallax2D."""
     s = Scene(res)
     s.node(name, "Node2D", **({"texture_filter": 1} if crisp else {}))
@@ -178,7 +189,121 @@ def map_scene(path, res, name, layers, crisp, side):
             s.node(lay["name"], "Parallax2D", ".", z_index=z, scroll_scale=f"Vector2({lay['scroll_speed']:g}, 1)")
         for i, q in enumerate(lay["pictures"]):
             s.node(f"Picture{i + 1}", "Sprite2D", lay["name"], position=f"Vector2({q['x']}, {q['y']})", texture=s.texture(q["picture"], q.get("normal")), centered="false")
+    if walls:
+        s.node("Walls", "StaticBody2D", ".")
+        s.shapes("Walls", walls)
     s.save(path)
+
+
+FADE = """extends Node2D
+## Fades the roof and front walls away while a player is inside.
+
+## Who opens the roof. Add your player to this group: select it, then Node > Groups.
+## As long as nothing is in the group, every CharacterBody2D counts as a player.
+@export var player_group: StringName = &"player"
+## Seconds the roof takes to fade.
+@export var fade_time := 0.25
+## How much of the roof stays visible while a player is inside. 0 = nothing.
+@export_range(0.0, 1.0) var visible_inside := 0.0
+
+var _players := 0
+var _tween: Tween
+
+
+func _ready() -> void:
+	$Indoors.body_entered.connect(_on_body.bind(1))
+	$Indoors.body_exited.connect(_on_body.bind(-1))
+
+
+func _is_player(body: Node) -> bool:
+	if get_tree().get_first_node_in_group(player_group):
+		return body.is_in_group(player_group)
+	return body is CharacterBody2D
+
+
+func _on_body(body: Node, change: int) -> void:
+	if not is_inside_tree() or not _is_player(body):
+		return
+	_players = maxi(_players + change, 0)
+	if _tween:
+		_tween.kill()
+	_tween = create_tween()
+	_tween.tween_property($Outside, "modulate:a", visible_inside if _players > 0 else 1.0, fade_time)
+"""
+
+
+def building_scene(path, res, name, inside, outside, walls, rooms, crisp):
+    """The inside is drawn under characters. The outside is drawn over them, and fades while a player is in one of the rooms."""
+    s = Scene(res)
+    more = {"script": s.script(FADE)} if outside and rooms else {}
+    s.node(name, "Node2D", **({"texture_filter": 1} if crisp else {}), **more)
+
+    def picture(node, q, **extra):
+        s.node(node, "Sprite2D", ".", **extra, position=f"Vector2({q['x']}, {q['y']})", texture=s.texture(q["picture"], q.get("normal")), centered="false")
+    picture("Inside", inside, z_index=-1)
+    if outside:
+        picture("Outside", outside)
+    if walls:
+        s.node("Walls", "StaticBody2D", ".")
+        s.shapes("Walls", walls)
+    if outside and rooms:
+        s.node("Indoors", "Area2D", ".")
+        s.shapes("Indoors", [(p, "solid") for p in rooms])
+    s.save(path)
+
+
+def effect_scene(path, res, name, frames, offset, glow, crisp):
+    s = Scene(res)
+    s.ext.append(f'[ext_resource type="SpriteFrames" path="{s.res}/{frames}" id="1"]')
+    more = {"texture_filter": 1} if crisp else {}
+    if glow:
+        s.sub.append('[sub_resource type="CanvasItemMaterial" id="glow"]\nblend_mode = 1\nlight_mode = 1\n')      # adds light, and stays bright in the dark
+        more["material"] = 'SubResource("glow")'
+    s.node(name, "AnimatedSprite2D", **more, sprite_frames='ExtResource("1")', autoplay='"default"', offset=f"Vector2({offset[0]:g}, {offset[1]:g})")
+    s.save(path)
+
+
+def ground_scene(path, res, name, picture, normal, w, h, crisp):
+    """A patch of repeating ground. Its corners can be moved in Godot to give it any shape."""
+    s = Scene(res)
+    s.node(name, "Polygon2D", z_index=-10, texture_repeat=2, **({"texture_filter": 1} if crisp else {}), texture=s.texture(picture, normal),
+           polygon=f"PackedVector2Array(0, 0, {w}, 0, {w}, {h}, 0, {h})")
+    s.save(path)
+
+
+def decal_scene(path, res, name, picture, normal, offset, crisp):
+    s = Scene(res)
+    s.node(name, "Sprite2D", z_index=-5, **({"texture_filter": 1} if crisp else {}), texture=s.texture(picture, normal), offset=f"Vector2({offset[0]:g}, {offset[1]:g})")
+    s.save(path)
+
+
+SIDES = ("right_side", "bottom_side", "left_side", "top_side")
+CORNERS = ("top_left_corner", "top_right_corner", "bottom_right_corner", "bottom_left_corner")
+
+
+def tileset(path, res, atlas, normal, tw, th, tiles, terrains, corners, solid):
+    """A TileSet for TileMapLayer. tiles: [(column, row, terrain or None, {neighbour: terrain})]"""
+    s = Scene(res)
+    tex = s.texture(atlas, normal)
+    src = f'[sub_resource type="TileSetAtlasSource" id="atlas"]\ntexture = {tex}\ntexture_region_size = Vector2i({tw}, {th})\n'
+    a, b, c, d = -tw // 2, -th // 2, tw - tw // 2, th - th // 2
+    for col, row, terrain, near in tiles:
+        k = f"{col}:{row}/0"
+        src += f"{k} = 0\n"
+        if terrain is not None:
+            src += f"{k}/terrain_set = 0\n{k}/terrain = {terrain}\n" + "".join(f"{k}/terrains_peering_bit/{n} = {v}\n" for n, v in near.items())
+        if solid:
+            src += f"{k}/physics_layer_0/polygon_0/points = PackedVector2Array({a}, {b}, {c}, {b}, {c}, {d}, {a}, {d})\n"
+    s.sub.append(src)
+    out = f"tile_size = Vector2i({tw}, {th})\n"
+    if solid:
+        out += "physics_layer_0/collision_layer = 1\n"
+    if terrains:
+        out += f"terrain_set_0/mode = {1 if corners else 2}\n"
+        for i, (n, rgb) in enumerate(terrains):
+            out += f'terrain_set_0/terrain_{i}/name = "{n}"\nterrain_set_0/terrain_{i}/color = Color({rgb[0]:.3f}, {rgb[1]:.3f}, {rgb[2]:.3f}, 1)\n'
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write('[gd_resource type="TileSet" format=3]\n\n' + "\n".join(s.ext) + "\n\n" + "\n".join(s.sub) + "\n[resource]\n" + out + 'sources/0 = SubResource("atlas")\n')
 
 
 def video(path, folder, count, fps, w, h):

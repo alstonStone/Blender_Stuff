@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import bpy
 import numpy as np
 from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty, StringProperty
-from . import capture, output, palette_io, sprite, style
+from . import capture, output, palette_io, shapes, sprite, style
 from .sprite import JOBS, PIECE, Problem, Setup, clock
 from .style import P
 
@@ -30,8 +30,9 @@ FIT = [("FIT", "Fill the Icon", "Every model is made as large as fits, so a ring
 MAKE = [("GAME", "Game Map", "Pictures of the whole place, seen from one side, ready for Godot"),
         ("SPIN", "Spin Video", "The place turning around once, as a video for social media. The light turns along with it")]
 LIST_BY = [("COLLECTION", "Collections", "List your collections"), ("OBJECT", "Objects", "List every object, for models that aren't sorted into collections")]
-ROLES = [("FLOOR", "Floor", "Always captured. The Cut Line never touches it"), ("WALLS", "Walls", "Captured. The Cut Line can slice it, when it is on"),
-         ("SKIP", "Skip", "Left out of the picture. For size references, and for things you capture separately as an Object")]
+ROLES = [("FLOOR", "Floor", "Always captured. The Cut Line never touches it", 0), ("WALLS", "Walls", "Captured. The Cut Line can slice it, when it is on", 1),
+         ("COLLISION", "Collision", "Never in the picture. Each box becomes a collision shape in Godot, instead of the automatic ones. Use a few simple boxes", 3),
+         ("SKIP", "Skip", "Left out of the picture. For size references, and for things you capture separately as an Object", 2)]
 LAYERS = [("MAIN", "Main", "Where the characters walk"), ("FAR", "Far", "Distant scenery, such as mountains. Scrolls the slowest"),
           ("MIDDLE", "Middle", "Between the far scenery and the main layer"), ("NEAR", "Near", "In front of the characters. Scrolls faster than the main layer")]
 CHUNKS = [(str(n), f"{n} x {n}", t) for n, t in ((1024, "More files, and the least memory in the game"), (2048, "A good balance for Godot"),
@@ -47,7 +48,7 @@ class ST_Item(bpy.types.PropertyGroup):
 
 class ST_Place(bpy.types.PropertyGroup):
     kind: StringProperty()
-    role: EnumProperty(name="Role", items=ROLES, default="WALLS", description="What the map does with this. Collections named Floor or Walls are set for you")
+    role: EnumProperty(name="Role", items=ROLES, default="WALLS", description="What the map does with this. Collections named Floor, Walls or Collision are set for you")
     layer: EnumProperty(name="Layer", items=LAYERS, default="MAIN", description="How fast this scrolls when the camera moves")
 
 
@@ -95,6 +96,8 @@ class ST_Map(bpy.types.PropertyGroup):
     chunk: P(EnumProperty, "Picture Size", "Maps larger than this are saved as several pictures, so Godot only draws the ones near the camera", items=CHUNKS, default="2048")
     save_scene: P(BoolProperty, "Godot Scene (.tscn)", "A scene with every picture already in its place. Drag it into your level", default=True)
     save_normal: P(BoolProperty, "Normal Maps", "Extra pictures that let torches and spells in Godot light the correct side of walls", default=True)
+    collision: P(BoolProperty, "Wall Collision", "Adds simple collision shapes to the Godot scene, made from the bottom of your Walls. Small gaps and bumps are smoothed over so "
+                 "characters don't snag, and doorways stay open. In Side View, Floor and Walls are both solid", default=False)
     speed_far: P(FloatProperty, "Far Speed", "How fast the Far layer scrolls. 0 = stands still, 1 = the same speed as the main layer", default=.25, min=0, max=1)
     speed_middle: P(FloatProperty, "Middle Speed", "How fast the Middle layer scrolls. 0 = stands still, 1 = the same speed as the main layer", default=.6, min=0, max=1)
     speed_near: P(FloatProperty, "Near Speed", "How fast the Near layer scrolls. Above 1 = faster than the main layer", default=1.3, min=1, max=4)
@@ -119,7 +122,7 @@ class ST_Map(bpy.types.PropertyGroup):
 SAVED = {"object_studio": ("OBJECT", ("split", "count", "anchor", "border", "collision", "base_height", "save_scene", "save_normal", "save_map", "save_teams",
                                       "save_shadow", "shadow_strength", "look", "folder", "res_folder")),
          "icon_studio": ("ICON", ("split", "size_choice", "size_custom", "fit", "turn", "tilt", "border", "save_normal", "save_teams", "look", "folder")),
-         "map_studio": ("MAP", ("turn", "chunk", "save_scene", "save_normal", "speed_far", "speed_middle", "speed_near", "spin_width", "spin_seconds", "spin_fps",
+         "map_studio": ("MAP", ("turn", "chunk", "save_scene", "save_normal", "collision", "speed_far", "speed_middle", "speed_near", "spin_width", "spin_seconds", "spin_fps",
                                 "spin_color", "spin_frames", "look", "folder", "res_folder"))}
 for _tool, (_kind, _keys) in SAVED.items():
     style.TOOLS[_tool] = (sprite.GROUPS[_kind], [(k, k) for k in _keys])
@@ -156,9 +159,8 @@ def rows(context, by, objs):
     return out
 
 
-def place_rows(context, objs):
-    """[(kind, name, objects)] for a map: every collection that directly holds something, or every object."""
-    m = context.scene.studio_map
+def place_rows(context, objs, m):
+    """[(kind, name, objects)] for a map or building: every collection that directly holds something, or every object."""
     if m.list_by == "OBJECT":
         return [("OBJECT", o.name, [o]) for o in objs if solid([o])]
     have, out = set(objs), []
@@ -176,7 +178,7 @@ def place_rows(context, objs):
 
 def first_role(name):
     low = name.lower()
-    return next((r for w, r in (("floor", "FLOOR"), ("ground", "FLOOR"), ("wall", "WALLS"), ("skip", "SKIP")) if low.startswith(w)), "WALLS")
+    return next((r for w, r in (("floor", "FLOOR"), ("ground", "FLOOR"), ("wall", "WALLS"), ("collision", "COLLISION"), ("skip", "SKIP")) if low.startswith(w)), "WALLS")
 
 
 def first_layer(name):
@@ -186,7 +188,7 @@ def first_layer(name):
 
 def relist(context, objs):
     sc = context.scene
-    for g in (sc.studio_object, sc.studio_icon):
+    for g in (sc.studio_object, sc.studio_icon, sc.studio_ground):
         want = [r[:2] for r in rows(context, g.split, objs)]
         if [(i.kind, i.name) for i in g.items] != want:
             was = {(i.kind, i.name): i.use for i in g.items}
@@ -197,7 +199,7 @@ def relist(context, objs):
         if g.shown >= len(g.items):
             g.shown = 0
     m = sc.studio_map
-    want = [r[:2] for r in place_rows(context, objs)]
+    want = [r[:2] for r in place_rows(context, objs, m)]
     if [(i.kind, i.name) for i in m.places] != want:
         was = {(i.kind, i.name): (i.role, i.layer) for i in m.places}
         m.places.clear()
@@ -250,6 +252,11 @@ def join_data(path, data, key):
     except (OSError, ValueError):
         pass
     write(path, data)
+
+
+def join_files(path, data, base, files):
+    data["files"] = {f: output.digest(os.path.join(base, f)) for f in files}
+    join_data(path, data, "items")
 
 
 def write(path, data):
@@ -364,7 +371,7 @@ def object_render(context):
             j = next(j for j, g in enumerate(pg) if g["first"] <= i < g["first"] + g["count"])
             return j, pg[j]["columns"], pg[j]["rows"], i - pg[j]["first"]
         l, t = S.box[:2]
-        data = {"format": "studio_object", "version": 1, "tool": "Studio Tools 3.2", "name": name, "pixels_per_meter": round(S.ppm, 4), "frame_width": w, "frame_height": h,
+        data = {"format": "studio_object", "version": 1, "tool": output.TOOL, "name": name, "pixels_per_meter": round(S.ppm, 4), "frame_width": w, "frame_height": h,
                 "offset": [l + w / 2, -(t - h / 2)], "views": []}
         if S.shadow:
             sl, st, sw, sh = S.shadow_box
@@ -472,7 +479,7 @@ def icon_render(context):
             icons[name]["normal"] = save(file_name(name, "normal") + ".png", normal)
         notes += [x for x in S.notes if x not in notes]
         sprite.show(context, [(img, "")], name)
-    join_data(os.path.join(top, "icon_data.json"), {"format": "studio_icons", "version": 1, "tool": "Studio Tools 3.2", "icons": icons,
+    join_data(os.path.join(top, "icon_data.json"), {"format": "studio_icons", "version": 1, "tool": output.TOOL, "icons": icons,
                                                     "files": {f: output.digest(os.path.join(top, f)) for f in files}}, "icons")
     context.scene.studio_sprite.info = "\n".join([f"Finished in {clock(time.time() - started)}", f"Saved in {top}", f"{len(files)} files"] + notes)
 
@@ -489,6 +496,94 @@ def icon_files(context):
 
 
 # ---------------------------------------------------------------- maps
+def level_of(meshes):
+    """The height of most of the floor."""
+    z, area = [], []
+    for v, tri in meshes:
+        a, b, c = (v[tri[:, k]] for k in range(3))
+        n = np.cross(b - a, c - a)
+        up = np.abs(n[:, 2]) > .7 * np.linalg.norm(n, axis=1)
+        z.append(((a + b + c) / 3)[up, 2])
+        area.append(np.abs(n[up, 2]))
+    if not z or not len(np.concatenate(z)):
+        return None
+    z, area = np.concatenate(z), np.concatenate(area)
+    order = np.argsort(z)
+    if area.sum() <= 0:
+        return None
+    z, area = z[order], area[order].cumsum()
+    low, high = z[np.searchsorted(area, area[-1] * .5)], z[-1]
+    return float(low if low < high else high)
+
+
+def loose_parts(v, tri):
+    """The separate boxes inside one object."""
+    v, tri = shapes.weld(v, tri)
+    own = np.arange(len(v))
+    while True:
+        new = own.copy()
+        low = new[tri].min(1)
+        for k in range(3):
+            np.minimum.at(new, tri[:, k], low)
+        if (new == own).all():
+            break
+        own = new
+    return [v[own == k] for k in np.unique(own[tri])]
+
+
+class Blocks:
+    """Collision for a place, in pixels from the anchor. y points down, as in Godot."""
+    def __init__(self, scene, view, anchor, walls, boxes=(), floors=(), level=None, side=False):
+        self.view, self.anchor, self.side = view, np.asarray(anchor, float), side
+        self.across, self.deep = view.right, np.array([-math.sin(view.a), math.cos(view.a), 0.])
+        found = level_of(capture.world_meshes(scene, floors)) if floors else None
+        self.floor = found if found is not None else level if level is not None else 0.0
+        self.grid, self.mask = shapes.section(self.turned(capture.world_meshes(scene, list(walls) + (list(floors) if side else []))), self.heights) if walls or side else (None, None)
+        self.boxes = capture.world_meshes(scene, boxes) if boxes else []
+
+    def turned(self, meshes):
+        if not self.side:
+            return meshes
+        return [(np.column_stack([v @ self.across, v[:, 2], v @ self.deep]), t) for v, t in meshes]
+
+    def heights(self, v):
+        if self.side:                                                 # characters walk through the middle of the scene
+            return [1e-4]
+        low = max(float(v[:, 2].min()), self.floor)
+        return [low + .15, low + .4] if low < self.floor + 1 else []      # lamps and arches above your head don't block
+
+    def pixels(self, pts):
+        """Flat points in meters -> whole pixels."""
+        p = np.outer(pts[:, 0], self.across) + np.outer(pts[:, 1], [0, 0, 1]) if self.side else np.column_stack([pts, np.full(len(pts), self.floor)])
+        x, y = self.view.project(p - self.anchor)
+        out = []
+        for q in np.rint(np.column_stack([x, -y])).astype(int).tolist():
+            if not out or q != out[-1]:
+                out.append(q)
+        return out[:-1] if len(out) > 1 and out[0] == out[-1] else out
+
+    def walls(self):
+        """[(points, 'solid' or 'edge')]"""
+        if self.boxes:
+            out = []
+            for v, tri in self.boxes:
+                for p in loose_parts(v, tri):
+                    if not self.side:
+                        p = p.copy()
+                        p[:, 2] = self.floor
+                    x, y = self.view.project(p - self.anchor)
+                    h = hull(np.column_stack([x, -y]))
+                    if h:
+                        out.append(([list(q) for q in h], "solid"))
+            return out
+        if self.mask is None:
+            return []
+        return [(q, kind) for q, kind in ((self.pixels(p), kind) for p, kind in shapes.outlines(self.grid, self.mask)) if len(q) > 2]
+
+    def rooms(self):
+        return [q for q in (self.pixels(p) for p in shapes.rooms(self.grid, self.mask)) if len(q) > 2] if self.mask is not None else []
+
+
 class Layer:
     """One layer of a map, ready to be captured. Most maps have only one."""
     def __init__(self, context, key, objs, walls, middle, spin=False):
@@ -524,13 +619,13 @@ def layers(context, spin=False):
     objs = sprite.refresh(context)
     got, walls = {}, {}
     apart = sc.studio_style.view == "SIDE" and not spin
-    for (_, _, members), i in zip(place_rows(context, objs), m.places):
-        if i.role != "SKIP":
+    for (_, _, members), i in zip(place_rows(context, objs, m), m.places):
+        if i.role not in ("SKIP", "COLLISION"):
             key = i.layer if apart else "MAIN"
             got.setdefault(key, []).extend(o for o in members if o not in got.get(key, []))
             walls.setdefault(key, []).extend(members if i.role == "WALLS" else ())
     if not got:
-        raise Problem("Nothing to capture. Every row in the list is set to Skip" if len(m.places) else
+        raise Problem("Nothing to capture. Every row in the list is set to Skip or Collision" if len(m.places) else
                       "Nothing to capture. Open or import a model, and check that it isn't hidden from renders")
     main = capture.world_points(sc, got.get("MAIN") or next(iter(got.values())))
     if not len(main):
@@ -539,33 +634,30 @@ def layers(context, spin=False):
     return [Layer(context, k, got[k], walls[k], middle, spin) for k in ("FAR", "MIDDLE", "MAIN", "NEAR") if k in got]
 
 
+def map_walls(context, L):
+    """Collision for the map, or nothing when it isn't asked for."""
+    sc, m = context.scene, context.scene.studio_map
+    got = {"FLOOR": [], "WALLS": [], "COLLISION": []}
+    for (_, _, members), i in zip(place_rows(context, sprite.refresh(context), m), m.places):
+        if i.role in got and (i.role == "COLLISION" or sc.studio_style.view != "SIDE" or i.layer == "MAIN"):
+            got[i.role] += members
+    if not m.save_scene or not (got["COLLISION"] or m.collision):
+        return []
+    side = sc.studio_style.view == "SIDE"
+    out = Blocks(sc, L.view, L.S.anchor, got["WALLS"], got["COLLISION"], got["FLOOR"], m.keep_below, side).walls()
+    if not out:
+        L.S.notes.append("! No collision shapes were made. " + ("In Side View, the Floor or Walls must cross the middle of the scene (Y = 0)" if side
+                                                                 else "Give at least one row the Walls role, and check that the walls reach the floor"))
+    return out
+
+
 def coverage(studio, view, box, cell):
     """Which pieces of the area have something in them. Empty ones don't need a render."""
     l, t, w, h = box
     nx, ny = -(-w // cell), -(-h // cell)
     grid = np.zeros((ny + 1, nx + 1), int)
-    dg, keep = studio.scene.view_layers[0].depsgraph, set(studio.shown())
-    for inst in dg.object_instances:
-        o = inst.object
-        owner = inst.parent.original if inst.is_instance and inst.parent else o.original
-        if owner not in keep or o.type not in capture.GEO:
-            continue
-        m, tri = np.array(inst.matrix_world), None
-        try:
-            me = o.to_mesh() if o.type != "VOLUME" else None
-        except RuntimeError:
-            me = None
-        if me and len(me.vertices):
-            v = np.empty(len(me.vertices) * 3, np.float32)
-            me.vertices.foreach_get("co", v)
-            me.calc_loop_triangles()
-            tri = np.empty(len(me.loop_triangles) * 3, np.int32)
-            me.loop_triangles.foreach_get("vertices", tri)
-            v, tri = v.reshape(-1, 3), tri.reshape(-1, 3)
-            o.to_mesh_clear()
-        if tri is None or not len(tri):                                 # smoke, points: use the box around it
-            v, tri = np.array(o.bound_box, float), np.arange(8)[None]
-        x, y = view.project(v @ m[:3, :3].T + m[:3, 3])
+    for v, tri in capture.world_meshes(studio.scene, studio.shown()):
+        x, y = view.project(v)
         col, row = (x - l)[tri], (t - y)[tri]
         a, b = (np.clip(np.floor((e - 3) / cell), 0, n - 1).astype(int) for e, n in ((col.min(1), nx), (row.min(1), ny)))
         c, d = (np.clip(np.floor((e + 3) / cell), 0, n - 1).astype(int) for e, n in ((col.max(1), nx), (row.max(1), ny)))
@@ -727,12 +819,15 @@ def map_render(context):
     S = todo[0].S
     S.notes = []
     flat = 1.0 if style.square(S.st) else math.sin(math.radians(style.tilt(S.st)))
-    data = {"format": "studio_map", "version": 1, "tool": "Studio Tools 3.2", "name": name, "pixels_per_meter": round(S.ppm, 4),
+    data = {"format": "studio_map", "version": 1, "tool": output.TOOL, "name": name, "pixels_per_meter": round(S.ppm, 4),
             "camera_tilt_degrees": round(style.tilt(S.st), 3), "view_angle": m.turn, "ground_scale_y": round(flat, 6),
             "origin": "The point 0, 0, 0 in Blender is at 0, 0", "layers": saved}
     if m.save_scene:
-        res = sprite.godot_folder(S, base, name)
-        output.map_scene(os.path.join(base, file_name(name) + ".tscn"), res, file_name(name), saved, not S.smooth, S.st.view == "SIDE")
+        res, walls = sprite.godot_folder(S, base, name), map_walls(context, next((L for L in todo if L.key == "MAIN"), todo[0]))
+        if walls:
+            data["collision"] = [{"points": p, "kind": k} for p, k in walls]
+            S.notes.append(f"{len(walls)} collision shape{'s' if len(walls) != 1 else ''}")
+        output.map_scene(os.path.join(base, file_name(name) + ".tscn"), res, file_name(name), saved, not S.smooth, S.st.view == "SIDE", walls)
         files.append(file_name(name) + ".tscn")
     old = os.path.join(base, f"{name}_map_data.json")
     try:                                                                # pictures of an earlier, larger version of this map

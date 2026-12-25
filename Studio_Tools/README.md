@@ -1,33 +1,32 @@
-# Studio Tools 3.2.0
+# Studio Tools 3.3.0
 
 Built and tested for **Blender 5.0.1**, **5.3.1** and **Godot 4.8**.
 
 | In this folder | What it is |
 | - | - |
-| `studio_tools-3.2.0.zip` | The Blender add-on: **Style**, **Palette** and **Capture** tabs. Don't unzip it |
+| `studio_tools-3.3.0.zip` | The Blender add-on: **Style**, **Palette** and **Capture** tabs. Don't unzip it |
 | `examples/` | A small knight and a game style to try first |
-| `gif_maker/` | The GIF Maker, updated for this version |
-| `older_tools/` | Terrain Studio, for textures, decals and tiles. Version 3.3 replaces it |
+| `gif_maker/` | The GIF Maker. Not changed in this version |
 | `addon_source/` | The add-on's code, for reference only |
 
 
-## New in 3.2
+## New in 3.3
 
-- The **Sprites** tab is now **Capture**. Its menu at the top asks what you are capturing: a character, an object, a map or an icon.
-- **Maps of any size** render in small pieces, so a large place can't crash Blender.
-- **Every team** can be saved from one render. **Show Team** switches the preview.
-- **No more list of old styles.** Nothing loads by itself. Use **Load Style** or **Create New Style**.
-- **Remove Model** clears the model you imported.
-- Sheets carry their layout inside the PNG, so the GIF Maker reads them anywhere.
+- **Building or Room:** a house players can walk into. In Godot, the roof and front walls fade away while a player is inside.
+- **Ground or Tiles:** repeating ground, flat details, floor tiles and Mario-style platform tiles.
+- **Effect:** fire, smoke and magic.
+- **Wall Collision for maps:** a checkbox that adds simple collision shapes. It is **off** by default. You can also place your own boxes in a collection named *Collision*.
+- **EEVEE is the renderer for new styles.** Styles you already have keep theirs. Change it under **Style > Rendering**.
+- **Fixed:** particles that use an object from a hidden collection are now captured.
 
-**One change in file names:** with *Sheet per Team* on, each sheet has its team's name, such as `Knight_Walk_Red_sheet.png`. The extra sheet without a team name is no longer made.
+The old Terrain Studio is replaced, so it is no longer included. If you still use it, keep your copy from version 3.2.
 
 
 ## 1. Install or update
 
 1. In Blender, open **Edit > Preferences > Get Extensions**.
 2. Click the small arrow at the top right and choose **Install from Disk**.
-3. Pick `studio_tools-3.2.0.zip`.
+3. Pick `studio_tools-3.3.0.zip`.
 4. Restart Blender if you had an older version.
 5. In the 3D View, press **N**. You now have the **Style**, **Palette** and **Capture** tabs.
 
@@ -122,8 +121,9 @@ Every object gets its own folder with a **Godot scene** (`Tree.tscn`). Drag it i
 | Floor | Always captured. The Cut Line never touches it |
 | Walls | Captured, and the Cut Line can slice it |
 | Skip | Left out. For size references, and for things you capture as an Object |
+| Collision | Never in the picture. Its boxes become collision shapes in Godot |
 
-Collections whose names start with *Floor* or *Walls* are set for you. If everything is in one collection, switch the list from **Collections** to **Objects**.
+Collections whose names start with *Floor*, *Walls* or *Collision* are set for you. If everything is in one collection, switch the list from **Collections** to **Objects**.
 
 3. Press **Check**. It shows the size, the number of pictures and about how long it takes.
 4. Press **Render Map**. If you stop it with Esc, or the computer turns off, press the button again to carry on.
@@ -131,6 +131,19 @@ Collections whose names start with *Floor* or *Walls* are set for you. If everyt
 You get a Godot scene with every picture in its place. The point 0, 0, 0 in Blender is at 0, 0 in Godot.
 
 **Preview** shows the whole map scaled down, plus a close-up at real pixel size. The close-up follows the 3D cursor (Shift + right-click to move it).
+
+### Collision
+
+There are two ways to stop characters from walking through walls:
+
+- **Wall Collision** (a checkbox, off by default): makes simple shapes from the bottom of your **Walls**. Gaps and bumps smaller than about half a meter are smoothed over, so characters don't snag. Doorways stay open.
+- **A collection named *Collision*:** put a few simple boxes in it. They become the collision shapes and never appear in the picture. If you have one, it is used instead of the checkbox.
+
+To see the shapes in Godot, turn on **Debug > Visible Collision Shapes** and run your game. Don't edit them in the map's own scene, because rendering again replaces that file.
+
+In a one-piece map without a Floor row, set **Keep Below Height** just above the floor. The shapes are taken from there.
+
+In Side View, the shapes come from the middle of the scene (Y = 0), where the characters walk. Floor and Walls are both solid.
 
 ### Cut Line
 
@@ -152,21 +165,66 @@ Each row also gets a layer: **Far**, **Middle**, **Main** or **Near**. The Godot
 Makes an MP4 of the place turning around once, for social media.
 
 
-## 7. Icons
+## 7. Buildings and rooms
+
+1. Sort the model into collections named **Walls**, **Roof** and **Inside** (floor and furniture). Or switch the list to **Objects** and give each one a role.
+2. Set the menu to **Building or Room** and press **Read Model**.
+3. Press **Render Building**, and drag the `.tscn` into your level.
+
+| Setting | What it does |
+| - | - |
+| Make | *Building* has an outside that fades. *Room* only has the inside |
+| Cut Front | How much of the front is cut away in the inside picture. A little more than the front wall's thickness |
+| Keep Below | How much of the cut wall stays, so players still see where it is |
+
+**Doors:** make the opening at least 0.8 m wide.
+
+**In Godot:** put the building and your characters under the same **Node2D** with **Y Sort Enabled** turned on.
+
+**Who opens the roof:** every CharacterBody2D, until you add something to a group named `player`. Then only that group does. Select your player, open the **Node** tab beside the Inspector, choose **Groups**, and add `player`.
+
+
+## 8. Ground and tiles
+
+Put each ground in its own collection, as a flat plane. Set the menu to **Ground or Tiles** and choose what to make.
+
+| Make | How to model it | In Godot |
+| - | - | - |
+| **Repeating Texture** | A flat plane, about 4 x 4 m | Drag the `.tscn` into your level. Move its corners to give it any shape |
+| **Decal** | A flat patch of any shape | Drag the `.tscn` into your level |
+| **Floor Tiles** | One plane for each kind of ground. A 4 x 4 m plane becomes 16 tiles | Add a **TileMapLayer** and drag the `.tres` onto its **Tile Set** |
+| **Platform Tiles** | One block, 3 tiles wide and 3 tall, facing the front view (numpad 1) | The same, then paint with the **Terrains** tab. Godot picks the right edges and corners |
+
+- **Tile Size** is 1 meter to start with. Change it in the panel.
+- **Edges:** use *Blend Edges* for grass and dirt, and *Already Repeats* for bricks and planks.
+- **Blend Two Grounds** makes the 16 tiles for painting one ground into another, such as dirt into grass. Paint them with the **Terrains** tab.
+- **Square tiles:** in the Style tab, set **Floor Shape** to **Square**. With *Natural*, a tile is a little less tall than it is wide.
+
+
+## 9. Effects
+
+1. Animate your effect, or bake its simulation.
+2. Set the menu to **Effect** and press **Read Model**.
+3. Turn **Glow** on for fire and magic, or off for smoke and dust.
+4. Under **Frames**, use the whole timeline or choose a part of it. 8 to 40 pictures is plenty.
+5. Press **Render Effect**. The `.tscn` plays by itself.
+
+
+## 10. Icons
 
 1. Set the menu to **Icon or UI**. Each collection becomes one icon.
 2. Choose the size, and the angle with **Turn** and **Look Down**.
 3. **Fill the Icon** makes everything as large as fits. **True Scale** keeps a sword bigger than a ring.
 
 
-## 8. Live Preview
+## 11. Live Preview
 
 Turn it on at the bottom of any tab. Colors, looks and teams repaint at once. Changing the camera, the light or the model renders again, which takes a moment longer. It pauses in Edit Mode and while an animation plays.
 
 **Save This Frame** saves exactly what you see as a single PNG.
 
 
-## 9. Characters in Godot
+## 12. Characters in Godot
 
 This part assumes you have never done it before.
 
@@ -205,7 +263,7 @@ This is for 8 directions, and an animation named *Walk*.
 **Using Sprite2D instead?** Set Hframes and Vframes from the JSON. `frame = direction * frames + animation_frame`.
 
 
-## 10. GIF Maker
+## 13. GIF Maker
 
 - **New sheets** are read correctly even after you move or rename them.
 - **Older sheets** need their JSON file beside them. Without it, type the number of **Directions** and **Frames per animation**. Names with *Static_Pose* are read as still.
@@ -223,7 +281,9 @@ This is for 8 directions, and an animation named *Walk*.
 | `..._teammap...png` | Which pixels are team colors. Red = team color number, green = shade, blue = amount |
 | `..._shadow...png` | The ground shadow |
 | `Knight_frames.tres` | Every animation and direction, ready for AnimatedSprite2D |
-| `Tree.tscn`, `Arena.tscn` | Finished Godot scenes for objects and maps |
+| `Tree.tscn`, `Arena.tscn` | Finished Godot scenes |
+| `House_outside.png`, `House_inside.png` | The two pictures of a building |
+| `Grass_Dirt_tiles.tres` | A TileSet for TileMapLayer |
 | `Arena_0_0.png`, `Arena_1_0.png` | The pictures of a large map: column, then row |
 | `..._data.json` | Sizes, offsets, positions, speeds and team colors |
 
@@ -232,8 +292,8 @@ If you edit a file and render again, the tool warns you and copies your version 
 
 ## Not finished yet
 
-- **Version 3.3:** buildings and rooms, ground and tiles, and effects.
-- **After that:** the Godot add-on. It will load only the parts of a large map near the camera. For now, a map scene loads all its pictures.
+- **Next:** the Godot add-on. It will load only the parts of a large map near the camera. For now, a map scene loads all its pictures.
 - **Equipment layers** come in a later step.
-- **Fire and smoke** have not been tested.
+- **Baked fire and smoke simulations** have not been tested, only smoke made with materials, and particles.
+- **Collision** is simple on purpose. Bridges and upper floors need their own shapes in your level.
 - **Shadows** in a level Side View aren't possible, because the camera can't see the ground.
