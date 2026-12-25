@@ -197,7 +197,7 @@ def compose(q, x, tint, f, mats, look, palette, ppm):
     bands, a = look["bands"], q["a"]
     h, w = a.shape
     dark = np.asarray(look["dark"], float)
-    rgb, team = np.zeros((h, w, 3)), np.zeros((h, w), int)
+    rgb, team, count = np.zeros((h, w, 3)), np.zeros((h, w), int), np.zeros((h, w), int)
     pos = np.zeros((h, w))                                             # 0 = darkest shade, 1 = lightest
     edge = np.tile(dark, (h, w, 1))                                    # tinted outline color of every pixel
     edge_pos = np.zeros((h, w))
@@ -233,8 +233,8 @@ def compose(q, x, tint, f, mats, look, palette, ppm):
                 i = np.clip(np.floor(ly * k).astype(int), 0, k - 1)
             top = np.where(i >= n / 2, min(1, n - 1), 0) if n > 1 else np.zeros_like(i)
             if n == 1:                                                 # flat: outline still needs a darker shade
-                full = np.asarray(ramp, float)
-                tab = full[[int(np.clip(round((k - 1) * (.6 + info["shift"] / .75)), 0, k - 1))]]
+                full, spot = np.asarray(ramp, float), round(255 * float(np.clip(.6 + info["shift"] / .75, 0, 1))) / 255
+                tab = full[[int(np.rint((k - 1) * spot))]]
                 edge[m] = full[0]
             else:
                 edge[m], edge_pos[m] = tab[top], top / max(n - 1, 1)
@@ -247,7 +247,7 @@ def compose(q, x, tint, f, mats, look, palette, ppm):
                 rgb[m], pos[m] = blended(tab, t), t / (n - 1)
             else:
                 rgb[m] = tab[i]
-                pos[m] = i / (n - 1) if n > 1 else .6
+                pos[m] = i / (n - 1) if n > 1 else spot
             if ln.any() and (not tinted or n == 1):
                 c = rgb[m]
                 c[ln] = np.asarray(ramp, float)[0] if tinted else dark
@@ -259,7 +259,7 @@ def compose(q, x, tint, f, mats, look, palette, ppm):
                 t = np.full(m.sum(), info["team"])
                 if not tinted:
                     t[ln] = 0
-                team[m] = t
+                team[m], count[m] = t, n
         else:
             lv = centers[f[m]] if bands and not info["glow"] else lx
             gain = np.clip(.28 + .82 * lv, .08, 1.15)[:, None] * (1 if info["glow"] else tint[m])
@@ -284,13 +284,13 @@ def compose(q, x, tint, f, mats, look, palette, ppm):
     if look["outline"] != "NONE" and look["outer"]:
         for _ in range(look["thickness"]):
             new = np.zeros_like(solid)
-            src = [neighbours(v) for v in (edge, normal, team, edge_pos)]
+            src = [neighbours(v) for v in (edge, normal, team, edge_pos, count)]
             for i, s in enumerate(neighbours(solid)):
                 m = ~solid & ~new & s
                 edge[m], normal[m] = src[0][i][m], src[1][i][m]
                 edge_pos[m] = src[3][i][m]
                 if tinted:
-                    team[m] = src[2][i][m]
+                    team[m], count[m] = src[2][i][m], src[4][i][m]
                 new |= m
             rgb[new] = edge[new] if tinted else dark
             pos[new] = edge_pos[new]
@@ -300,15 +300,14 @@ def compose(q, x, tint, f, mats, look, palette, ppm):
         m = a & np.isin(q["mat"], [i for i in np.unique(q["mat"]) if int(i) not in mats])
         al[m] = np.ceil(np.clip(q["soft"][m], .01, 1) * 4) / 4 * 255
     nm = np.where(solid[..., None], normal * .5 + .5, [.5, .5, 1]) * 255
-    cm = np.dstack([team, pos * 255 * (team > 0), (team > 0) * 255., al])
+    cm = np.dstack([team + 16 * bool(look["blend"]) * (team > 0), pos * 255 * (team > 0), count * (team > 0), al])
     return tuple(np.rint(np.clip(np.dstack(v), 0, 255)).astype(np.uint8) for v in ((rgb, al), (nm, al), (cm,)))
 
 
 def soft_team(raw, mats, s):
     """Smooth look: tint team parts at full detail first, so soft edges mix correctly. Returns values per final pixel."""
     comb, alpha = raw["combined"].astype(float).copy(), np.clip(raw["alpha"], 0, 1)
-    team, light, part = np.zeros(alpha.shape), np.zeros(alpha.shape), np.zeros(alpha.shape)
-    w = np.array([.2126, .7152, .0722])
+    got, w = {}, np.array([.2126, .7152, .0722])                      # team color number -> (brightness, coverage)
     for mid, info in mats.items():
         m = (raw["mat"] == mid) & (alpha > 0)
         if not info["team"] or info["ramp"] is None or not len(info["ramp"]) or not m.any():
@@ -316,10 +315,16 @@ def soft_team(raw, mats, s):
         base = raw["base"][m] if info["textured"] else np.tile(to_linear(np.asarray(info["base"]) / 255), (m.sum(), 1))
         shade = comb[m] @ w / np.maximum(base @ w, .02) / np.maximum(alpha[m], 1e-3)
         comb[m] = to_linear(resample(info["ramp"], 1)[0] / 255) * (shade * alpha[m])[:, None]
-        team[m], light[m], part[m] = info["team"], shade, alpha[m]
-    al, pt = _cells(alpha, s).mean(-1), _cells(part, s).mean(-1)
-    return dict(alpha=al, comb=_cells(comb, s).mean(2) / np.maximum(al, 1e-4)[..., None], team=_cells(team, s).max(-1).astype(int),
-                shade=(_cells(light * part, s).mean(-1) / np.maximum(pt, 1e-6)), part=pt / np.maximum(al, 1e-4))
+        light, part = got.setdefault(info["team"], (np.zeros(alpha.shape), np.zeros(alpha.shape)))
+        light[m], part[m] = shade, alpha[m]
+    al = _cells(alpha, s).mean(-1)
+    team, most, lit = np.zeros(al.shape, int), np.zeros(al.shape), np.zeros(al.shape)
+    for slot, (light, part) in sorted(got.items()):                    # a pixel can only belong to one team color: the one covering most of it
+        p = _cells(part, s).mean(-1)
+        k = p > most
+        team[k], most[k] = slot, p[k]
+        lit[k] = (_cells(light * part, s).mean(-1) / np.maximum(p, 1e-6))[k]
+    return dict(alpha=al, comb=_cells(comb, s).mean(2) / np.maximum(al, 1e-4)[..., None], team=team, shade=lit, part=most / np.maximum(al, 1e-4))
 
 
 def compose_smooth(q, look, palette, ppm):
@@ -350,8 +355,35 @@ def compose_smooth(q, look, palette, ppm):
             solid |= new
     al = np.clip(al, 0, 1) * 255
     nm = np.where(al[..., None] > 0, normal * .5 + .5, [.5, .5, 1]) * 255
-    cm = np.dstack([team, pos * 255 * (team > 0), part * 255, al])
+    cm = np.dstack([team + 32 * (team > 0), pos * 255 * (team > 0), part * 255, al])
     return tuple(np.rint(np.clip(np.dstack(v), 0, 255)).astype(np.uint8) for v in ((rgb, al), (nm, al), (cm,)))
+
+
+def recolor(img, tmap, ramps, first):
+    """Put another team's colors into a finished picture, using its team map. Godot's shader follows exactly the same rule.
+    Red: team color number, + 16 for blended shades, + 32 for the Smooth look. Green: shade, 0 dark to 255 light.
+    Blue: how many shades the picture was made with, or for Smooth how much of the pixel is team color.
+    ramps, first: {number: colors} of the new team, and of the team the picture was made with. Without new colors a part stays as it is."""
+    out, flag = img.copy(), tmap[..., 0].astype(int)
+    slot, g = flag & 15, tmap[..., 1] / 255
+    for number, new in ramps.items():
+        here, old = slot == number, first.get(number)
+        if not here.any() or not new or old and [tuple(c) for c in new] == [tuple(c) for c in old]:
+            continue
+        new, last = np.asarray(new, float), len(new) - 1
+        m = here & (flag & 32 > 0)
+        if m.any() and old:                                            # take the first team's color out, put the new one in
+            much = (to_linear(g[m]) * 2 * tmap[..., 2][m] / 255)[:, None]
+            c = np.maximum(to_linear(out[..., :3][m] / 255) - to_linear(resample(old, 1)[0] / 255) * much, 0)
+            out[..., :3][m] = np.rint(np.clip(to_srgb(c + to_linear(resample(new, 1)[0] / 255) * much), 0, 1) * 255)
+        m = here & (flag & 16 > 0)
+        if m.any():
+            out[..., :3][m] = np.rint(blended(new, g[m] * last))
+        for n in np.unique(tmap[..., 2][here & (flag & 48 == 0)]):
+            m = here & (tmap[..., 2] == n) & (flag & 48 == 0)
+            i = np.rint(np.rint(g[m] * (int(n) - 1)) * last / (int(n) - 1)) if n > 1 else np.rint(g[m] * last)
+            out[..., :3][m] = new[i.astype(int)]
+    return out
 
 
 def background(img, kind):

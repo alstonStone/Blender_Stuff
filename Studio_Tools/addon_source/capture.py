@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 import bmesh
 import bpy
 import mathutils
@@ -49,21 +50,21 @@ def drawn(view_layer):
 
 def visible_objects(scene, view_layer, collection=None):
     """Objects that would be rendered, without cameras and lights."""
-    out = []
+    out = {}
 
     def walk(lc):
         if lc.exclude or lc.collection.hide_render:
             return
         for o in lc.collection.objects:
-            if not o.hide_render and o.type not in {"CAMERA", "LIGHT", "LIGHT_PROBE", "SPEAKER"} and o not in out:
-                out.append(o)
+            if not o.hide_render and o.type not in {"CAMERA", "LIGHT", "LIGHT_PROBE", "SPEAKER"}:
+                out[o] = True
         for c in lc.children:
             walk(c)
     walk(view_layer.layer_collection)
     if collection:
         keep = set(collection.all_objects)
-        out = [o for o in out if o in keep]
-    return out
+        return [o for o in out if o in keep]
+    return list(out)
 
 
 def root_object(objs):
@@ -201,8 +202,8 @@ def bare(o):
 
 
 def smoky(o):
-    """Is this drawn as smoke or fire instead of a surface?"""
-    if o.type == "VOLUME" or any(m.type == "FLUID" for m in o.modifiers):
+    """Is this drawn as smoke or fire instead of a surface? The burning log itself is a surface."""
+    if o.type == "VOLUME" or any(m.type == "FLUID" and m.fluid_type == "DOMAIN" and m.domain_settings.domain_type == "GAS" for m in o.modifiers):
         return True
     for s in o.material_slots:
         t = s.material and s.material.node_tree
@@ -321,6 +322,7 @@ class Studio:
         self.src, self.layer, self.objs, self.cfg = scene, view_layer, objs, cfg
         self.reach = 0.0                                          # how far the scene stretches from the anchor, for big maps
         self.slices, self.alias, self.sliced = [], {}, None
+        self.smoke, self.unseen, self.now, self.count = [], {}, None, 0
 
     def __enter__(self):
         self.made, self.hidden = [], []
@@ -392,6 +394,7 @@ class Studio:
             c.seed, c.use_animated_seed = 0, False
             if not smooth and not cfg["has_volume"]:
                 c.max_bounces = 0
+            self.samples, self.bounces = n, c.max_bounces
         else:
             r.engine = "BLENDER_EEVEE"
             t.eevee.taa_render_samples = max(n, 1 if smooth else 4)
@@ -403,16 +406,25 @@ class Studio:
         t.world = w
         if w.node_tree is None:
             w.use_nodes = True
-        bg = next(n for n in w.node_tree.nodes if n.type == "BACKGROUND")
-        bg.inputs["Color"].default_value = (*cfg["ambient_color"], 1)
-        bg.inputs["Strength"].default_value = cfg["ambient"] if smooth or cfg["has_volume"] else 0
+        self.world = next(n for n in w.node_tree.nodes if n.type == "BACKGROUND").inputs
+        self.world["Color"].default_value = (*cfg["ambient_color"], 1)
+        lit_all_around = smooth or cfg["has_volume"]                  # otherwise soft light is added exactly afterwards
+        self.around, self.env = cfg["ambient"] if lit_all_around else 0.0, None
+        if cfg.get("hdri") and lit_all_around:
+            self.around, nt = cfg["hdri"]["strength"], w.node_tree
+            pic, self.env, at = nt.nodes.new("ShaderNodeTexEnvironment"), nt.nodes.new("ShaderNodeMapping"), nt.nodes.new("ShaderNodeTexCoord")
+            pic.image = self._keep(bpy.data.images.load(cfg["hdri"]["file"], check_existing=False))
+            nt.links.new(at.outputs["Generated"], self.env.inputs[0])
+            nt.links.new(self.env.outputs[0], pic.inputs[0])
+            nt.links.new(pic.outputs[0], self.world["Color"])
+        self.smoke = [o for o in self.objs if smoky(o)] if cfg["has_volume"] else []
 
         cam = self._keep(bpy.data.cameras.new("ST Camera"))
         self.cam = self._keep(bpy.data.objects.new("ST Camera", cam))
         cam.type, cam.sensor_fit, cam.clip_start, cam.clip_end = "ORTHO", "HORIZONTAL", .01, 10000
         t.collection.objects.link(self.cam)
         t.camera = self.cam
-        self.suns = []
+        self.suns, self.sun = [], None
         for name, power, elev, turn, shadow in (("Sun", cfg["sun"], cfg["elevation"], cfg["direction"], True),
                                                 ("Fill", cfg["fill"], 30, cfg["direction"] + 110, False),
                                                 ("Rim", cfg["rim"], 35, 180 + cfg["direction"] * .5, False)):
@@ -427,6 +439,7 @@ class Studio:
             o = self._keep(bpy.data.objects.new("ST " + name, l))
             t.collection.objects.link(o)
             self.suns.append((o, math.radians(90 - elev), math.radians(turn)))
+            self.sun = o if shadow else self.sun
 
         self.clay = None
         if not smooth or cfg["shadow"]:
@@ -467,13 +480,13 @@ class Studio:
             v = t.view_layers.new("shadow")
             v.material_override = self.clay
             self._copy_excludes(v, excluded)
-            for lc in v.layer_collection.children:
-                if lc.collection != gc:
-                    for sub in self._walk(lc):
-                        sub.indirect_only = True
             for other in t.view_layers:
                 if other != v:
                     next(c for c in other.layer_collection.children if c.collection == gc).exclude = True
+        # what is rendered together. Clay light and shadows come from the lamps alone, so they can't share a render with smoke
+        self.passes = [("data",)] if smooth else [("data",), ("light",)] if self.smoke else [("data", "light")]
+        if cfg["shadow"]:
+            self.passes.append(("shadow",))
 
     @staticmethod
     def _walk(lc):
@@ -490,7 +503,46 @@ class Studio:
             if lc.collection.name in excluded and lc != layer.layer_collection:
                 lc.exclude = True
 
+    def _setup(self, names):
+        """Get the scene ready for one render. The user's own objects are put back in __exit__."""
+        t, lamps, shade = self.scene, names in (("light",), ("shadow",)), names == ("shadow",)
+        for v in t.view_layers:
+            v.use = v.name in names
+        self.world["Strength"].default_value = 0 if lamps else self.around
+        for o in self.smoke:
+            if o.hide_render != lamps:
+                o.hide_render = lamps
+        for o, _, _ in self.suns:                                 # only the sun makes the shadow on the ground, and an HDRI has its own sun in it
+            o.hide_render = shade and o != self.sun or self.env is not None and names == ("data",)
+        if self.sun:                                              # for the shadow, just as strong as it takes to make flat ground exactly white
+            self.sun.data.energy = math.pi / math.sin(math.radians(self.cfg["elevation"])) if shade else self.cfg["sun"]
+            self.sun.data.color = (1, 1, 1) if shade else self.cfg["sun_color"]
+        if t.render.engine == "CYCLES":                           # lamps shine directly, so light that bounces only costs time
+            t.cycles.max_bounces = 0 if lamps else self.bounces
+            t.cycles.samples = min(self.samples, 2) if shade and self.cfg["softness"] <= 0 else self.samples
+        if shade:                                                 # the model casts the shadow, but isn't in the picture
+            for o in bpy.data.objects:
+                if o != self.ground and o.visible_camera:
+                    self.unseen[o] = True
+                    o.visible_camera = False
+        else:
+            self._seen()
+
+    def _seen(self):
+        for o in self.unseen:
+            try:
+                o.visible_camera = True
+            except ReferenceError:
+                pass
+        self.unseen = {}
+
     def __exit__(self, *_):
+        self._seen()
+        for o in self.smoke:
+            try:
+                o.hide_render = False
+            except ReferenceError:
+                pass
         for o in self.hidden:
             try:
                 o.hide_render = False
@@ -574,25 +626,53 @@ class Studio:
         self.cam.rotation_euler = (math.pi / 2 - view.t, 0, view.a)
         self.cam.data.ortho_scale = w / view.ppm
         self.cam.data.clip_end = far * 2 + 100
+        around = self.cfg.get("sun_at", view.a)
         for o, tip, turn in self.suns:
-            o.rotation_euler = (tip, 0, self.cfg.get("sun_at", view.a) + turn)
+            o.rotation_euler = (tip, 0, around + turn)
+        if self.env:
+            self.env.inputs["Rotation"].default_value = (0, 0, -(around + self.cfg["hdri"]["turn"]))
         r.resolution_x, r.resolution_y = w * s, h * s
         r.pixel_aspect_x, r.pixel_aspect_y = view.stretch, 1
         if self.cfg["shadow"]:
             self.ground.location = tuple(anchor)
             self.ground.scale = (far * 4,) * 3
-        path = os.path.join(self.dir, "shot.exr")
-        r.filepath = path
-        # Not render(scene=...): in Blender 5.0 that takes the frame number from the scene you have open.
-        with bpy.context.temp_override(scene=t):
-            bpy.ops.render.render(write_still=True)
-        if not os.path.exists(path):
-            raise RuntimeError("Blender did not write the capture. Is the disk full, or was the render cancelled?")
-        ch, text = exr.read(path)
-        os.remove(path)
-        if text.get("Scene", t.name) != t.name or int(text.get("Frame", t.frame_current)) != t.frame_current:
-            raise RuntimeError(f"Blender rendered the wrong frame ({text.get('Scene')}, {text.get('Frame')}). Please report this")
-        return self._unpack(ch, text)
+        ch, first = {}, None
+        for names in self.passes:
+            if names != self.now:
+                self._setup(names)
+                self.now = names
+            self.count += 1
+            r.filepath = path = os.path.join(self.dir, f"shot{self.count}.exr")
+            # Not render(scene=...): in Blender 5.0 that takes the frame number from the scene you have open.
+            with bpy.context.temp_override(scene=t):
+                bpy.ops.render.render(write_still=True)
+            if not os.path.exists(path):
+                raise RuntimeError("Blender did not write the capture. Is the disk full, or was the render cancelled?")
+            got, text = self._take_in(path)
+            if text.get("Scene", t.name) != t.name or int(text.get("Frame", t.frame_current)) != t.frame_current:
+                raise RuntimeError(f"Blender rendered the wrong frame ({text.get('Scene')}, {text.get('Frame')}). Please report this")
+            ch.update(got)
+            first = first or text                                 # the names of the parts are in the first one
+        out = self._unpack(ch, first)
+        out["depth"] = out["depth"] - far                         # seen from the anchor, so neighbouring pieces fit together
+        return out
+
+    @staticmethod
+    def _take_in(path):
+        """Read a capture and delete the file. A virus scanner may hold on to it for a moment."""
+        for k in range(8):
+            try:
+                got = exr.read(path)
+                break
+            except OSError:
+                if k == 7:
+                    raise
+                time.sleep(.1)
+        try:
+            os.remove(path)
+        except OSError:
+            pass                                                  # the folder goes away at the end anyway
+        return got
 
     def _unpack(self, ch, text):
         def get(lay, names, ends):
@@ -613,7 +693,7 @@ class Studio:
         out["objects"] = {i: self.alias.get(n, n) for i, n in exr.crypto_names(text, "data.CryptoObject").items()}
         sh = get("shadow", ("Combined",), "RGB")
         if sh is not None:
-            out["shadow"] = sh.mean(-1)
+            out["shadow"] = np.clip(1 - sh.mean(-1), 0, 1) if self.sun else np.zeros(sh.shape[:2])          # 0 = lit ground, 1 = full shadow
         return out
 
 

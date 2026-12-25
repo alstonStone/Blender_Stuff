@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import bpy
 import numpy as np
 from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty, StringProperty
-from . import capture, output, palette_io, shapes, sprite, style
+from . import capture, godot, output, shapes, sprite, style
 from .sprite import JOBS, PIECE, Problem, Setup, clock
 from .style import P
 
@@ -53,6 +53,7 @@ class ST_Place(bpy.types.PropertyGroup):
 
 
 class ST_Object(bpy.types.PropertyGroup):
+    home = "objects"                                              # the folder inside the Godot project
     split: P(EnumProperty, "Make", "How the scene is divided into pictures", items=SPLIT, default="COLLECTION", update=sprite._relist)
     count: P(EnumProperty, "Views", "From how many sides the object is captured", items=VIEWS, default="1")
     anchor: P(EnumProperty, "Anchor", "The point you place in Godot. It also decides what is in front when characters walk around the object",
@@ -60,21 +61,24 @@ class ST_Object(bpy.types.PropertyGroup):
     border: P(IntProperty, "Border", "Empty pixels kept around the object on every side", default=0, min=0, max=64)
     collision: P(EnumProperty, "Collision", "The shape that blocks characters in Godot", items=COLLIDE, default="BASE")
     base_height: P(FloatProperty, "Base Height", "Only parts lower than this block characters, in meters", default=.5, min=.01, max=100, precision=2)
-    save_scene: P(BoolProperty, "Godot Scene (.tscn)", "A scene with the picture, normal map, shadow and collision shape already set up. Drag it into your level", default=True)
+    save_scene: P(BoolProperty, "Godot Scene", "A folder with a scene that has the picture, normal map, shadow and collision shape already set up. Drag the scene into your level. "
+                  "Off = only the pictures", default=True)
     save_normal: P(BoolProperty, "Normal Maps", "Extra pictures that let torches and spells in Godot light the correct side", default=True)
     save_map: P(BoolProperty, "Team Color Maps", "Extra pictures that mark the team parts, so Godot can change team colors while the game runs", default=True)
-    save_teams: P(BoolProperty, "Picture per Team", "Save finished pictures for every team you tick, from one render", default=False)
+    save_teams: P(BoolProperty, "Picture per Team", "Save finished pictures for every team you tick, from one render. Each team gets its own scene, unless the scene has a Team choice",
+                  default=False)
     save_shadow: P(BoolProperty, "Ground Shadow", "The object's shadow on the ground, as a separate picture that is drawn underneath", default=False)
     shadow_strength: P(FloatProperty, "Shadow Strength", "How dark the ground shadow is", default=.4, min=.05, max=1)
     look: P(StringProperty, "Look", "Empty = the game's look. Pick another look for objects only")
-    folder: P(StringProperty, "Save To", "Folder for finished objects. Each object gets its own folder inside it", subtype="DIR_PATH", default="//objects/",
+    folder: P(StringProperty, "Save To", "Empty = the folder named objects in your Godot project. Or choose your own folder for finished objects", subtype="DIR_PATH",
               options=set(style.PATH_OPTIONS))
-    res_folder: P(StringProperty, "Godot Folder", "Where you will put the files in your Godot project. Only needed when saving outside a Godot project", default="res://objects")
+    res_folder: StringProperty(default="res://objects")                    # only so version 3.3 can still read the style
     items: CollectionProperty(type=ST_Item)
     shown: IntProperty(default=0, min=0)
 
 
 class ST_Icon(bpy.types.PropertyGroup):
+    home = "icons"                                              # the folder inside the Godot project
     split: P(EnumProperty, "Make", "How the scene is divided into icons", items=SPLIT, default="COLLECTION", update=sprite._relist)
     size_choice: P(EnumProperty, "Icon Size", "Width and height of every icon, in pixels", items=ICON_SIZES, default="64")
     size_custom: P(IntProperty, "Pixels", "Your own icon size", default=80, min=8, max=2048)
@@ -85,17 +89,19 @@ class ST_Icon(bpy.types.PropertyGroup):
     save_normal: P(BoolProperty, "Normal Maps", "Only needed when lights in Godot should shine on the icons", default=False)
     save_teams: P(BoolProperty, "Icon per Team", "Save finished icons for every team you tick, from one render", default=False)
     look: P(StringProperty, "Look", "Empty = the game's look. Pick another look for icons only")
-    folder: P(StringProperty, "Save To", "Folder for finished icons", subtype="DIR_PATH", default="//icons/", options=set(style.PATH_OPTIONS))
+    folder: P(StringProperty, "Save To", "Empty = the folder named icons in your Godot project. Or choose your own folder for finished icons", subtype="DIR_PATH", options=set(style.PATH_OPTIONS))
     items: CollectionProperty(type=ST_Item)
     shown: IntProperty(default=0, min=0)
 
 
 class ST_Map(bpy.types.PropertyGroup):
+    home = "maps"                                              # the folder inside the Godot project
     make: EnumProperty(name="Make", items=MAKE, default="GAME", description="What to render")
     turn: P(FloatProperty, "View From", "Turns the view around the map. 0 = from the front (numpad 1). The light turns with it", default=0, min=-360, max=360, precision=0, step=4500)
     chunk: P(EnumProperty, "Picture Size", "Maps larger than this are saved as several pictures, so Godot only draws the ones near the camera", items=CHUNKS, default="2048")
-    save_scene: P(BoolProperty, "Godot Scene (.tscn)", "A scene with every picture already in its place. Drag it into your level", default=True)
-    save_normal: P(BoolProperty, "Normal Maps", "Extra pictures that let torches and spells in Godot light the correct side of walls", default=True)
+    save_scene: P(BoolProperty, "Godot Scene", "A folder with a scene that has every picture already in its place. Drag the scene into your level. Off = only the pictures", default=True)
+    save_normal: P(BoolProperty, "Normal Maps", "Extra pictures that let torches and spells in Godot light the correct side of walls. They are the largest part of a map, "
+                   "so turn them off when your game has no lights", default=True)
     collision: P(BoolProperty, "Wall Collision", "Adds simple collision shapes to the Godot scene, made from the bottom of your Walls. Small gaps and bumps are smoothed over so "
                  "characters don't snag, and doorways stay open. In Side View, Floor and Walls are both solid", default=False)
     speed_far: P(FloatProperty, "Far Speed", "How fast the Far layer scrolls. 0 = stands still, 1 = the same speed as the main layer", default=.25, min=0, max=1)
@@ -103,19 +109,19 @@ class ST_Map(bpy.types.PropertyGroup):
     speed_near: P(FloatProperty, "Near Speed", "How fast the Near layer scrolls. Above 1 = faster than the main layer", default=1.3, min=1, max=4)
     spin_width: P(EnumProperty, "Detail", "Pixels across the picture. The video itself is always 1080 pixels wide", items=SPIN_WIDTHS, default="540")
     spin_seconds: P(FloatProperty, "Seconds", "How long one full turn takes", default=6, min=1, max=60, precision=1)
-    spin_fps: P(IntProperty, "Pictures per Second", "Higher = smoother, and slower to render", default=15, min=4, max=60)
+    spin_fps: P(IntProperty, "Frame Rate", "Pictures per second. Higher = smoother, and slower to render", default=15, min=4, max=60)
     spin_color: P(FloatVectorProperty, "Background", "The color behind the model. Videos can't be see-through", subtype="COLOR_GAMMA", size=3, min=0, max=1, default=(.13, .14, .18))
     spin_frames: P(BoolProperty, "Single Pictures", "Also save every picture of the turn, with a see-through background", default=False)
     look: P(StringProperty, "Look", "Empty = the game's look. Pick another look for maps only")
-    folder: P(StringProperty, "Save To", "Folder for finished maps. Each map gets its own folder inside it", subtype="DIR_PATH", default="//maps/", options=set(style.PATH_OPTIONS))
-    res_folder: P(StringProperty, "Godot Folder", "Where you will put the files in your Godot project. Only needed when saving outside a Godot project", default="res://maps")
+    folder: P(StringProperty, "Save To", "Empty = the folder named maps in your Godot project. Or choose your own folder for finished maps", subtype="DIR_PATH", options=set(style.PATH_OPTIONS))
+    res_folder: StringProperty(default="res://maps")                    # only so version 3.3 can still read the style
     # about this model only
     list_by: EnumProperty(name="List By", items=LIST_BY, default="COLLECTION", description="What the list below shows", update=sprite._relist)
     places: CollectionProperty(type=ST_Place)
     cut: BoolProperty(name="Cut Line", default=False, description="Slice away the walls between the camera and the map, so they don't hide the floor. Only the picture changes, never your model")
     cut_distance: FloatProperty(name="Cut Distance", default=0, soft_min=-200, soft_max=200, precision=1, step=100,
                                 description="Where the walls are cut, in meters from the middle of the map. Positive = closer to the camera, so more of the walls stays")
-    keep_below: FloatProperty(name="Keep Below Height", default=.1, soft_min=-100, soft_max=100, precision=2, step=10,
+    keep_below: FloatProperty(name="Keep Below", default=.1, soft_min=-100, soft_max=100, precision=2, step=10,
                               description="Walls lower than this are never cut, in meters. For a map that is one single piece, set it just above the floor")
 
 
@@ -242,28 +248,6 @@ def still(S):
     return [SimpleNamespace(kind="STATIC", action=None, name="Still", start=f, end=f, loop="ONCE")]
 
 
-def join_data(path, data, key):
-    """Adds to a data file, so rendering one model doesn't forget the others in the same folder."""
-    try:
-        with open(path, encoding="utf-8") as fh:
-            old = json.load(fh)
-        data[key] = {**old.get(key, {}), **data[key]}
-        data["files"] = {**{f: s for f, s in old.get("files", {}).items() if os.path.isfile(os.path.join(os.path.dirname(path), f))}, **data["files"]}
-    except (OSError, ValueError):
-        pass
-    write(path, data)
-
-
-def join_files(path, data, base, files):
-    data["files"] = {f: output.digest(os.path.join(base, f)) for f in files}
-    join_data(path, data, "items")
-
-
-def write(path, data):
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, indent=2)
-
-
 def file_name(name, *more):
     return "_".join([name, *(style.safe(m) for m in more)]).replace(" ", "_")
 
@@ -301,6 +285,14 @@ def collision(S, view, pts):
     return hull(np.column_stack([x, -y]))
 
 
+def blocks(scene):
+    """Does this capture get collision shapes in Godot?"""
+    o, kind = sprite.options(scene), scene.studio_sprite.kind
+    if kind not in ("OBJECT", "MAP", "BUILDING") or not o.save_scene or kind == "MAP" and o.make != "GAME":
+        return False
+    return o.collision != "NONE" if kind == "OBJECT" else o.collision or any(i.role == "COLLISION" for i in o.places)
+
+
 def object_check(context):
     items = chosen(context)
     out, notes = [], []
@@ -325,8 +317,7 @@ def object_render(context):
     top = sprite.root_folder(context)
     for k, (name, objs) in enumerate(items):
         S = Setup(context, objs)
-        base = os.path.join(top, name)
-        os.makedirs(base, exist_ok=True)
+        F = godot.Folder(os.path.join(top, name), S.o.save_scene, f"{name}_object_data.json")
         yield k / len(items), f"{name}: measuring"
         with capture.Studio(S.scene, context.view_layer, S.objs, S.cfg) as studio:
             S.super = studio.super
@@ -348,17 +339,10 @@ def object_render(context):
                 for box, a in zip((cells, normals, maps), S.color(S.shade(ready))):
                     box.append([S.crop(a, canvas, S.box)])
                 shapes.append(collision(S, v, pts))
-        files = []
 
         def save(kind, data, pg, fw, fh):
-            names = []
-            for i, g in enumerate(pg):
-                rel = file_name(name, *([kind] if kind else []), *([str(i + 1)] if len(pg) > 1 else [])) + ".png"
-                output.png(os.path.join(base, rel), output.build(g, data, 1, fw, fh),
-                           output.about(1, S.dirs[g["first"]:g["first"] + g["count"]], fw, fh, 1, "ONCE", g["columns"]))
-                files.append(rel)
-                names.append(rel)
-            return names
+            return [F.png(file_name(name, *([kind] if kind else []), *([str(i + 1)] if len(pg) > 1 else [])) + ".png", output.build(g, data, 1, fw, fh),
+                          output.about(1, S.dirs[g["first"]:g["first"] + g["count"]], fw, fh, 1, "ONCE", g["columns"])) for i, g in enumerate(pg)]
         teams = sprite.teams_to_save(S)
         by_team = {t: save(t, [[sprite.in_team(S, c[0], m[0], r)] for c, m in zip(cells, maps)], pages, w, h) for t, r in teams}
         main = next(iter(by_team.values())) if by_team else save("", cells, pages, w, h)
@@ -376,7 +360,11 @@ def object_render(context):
         if S.shadow:
             sl, st, sw, sh = S.shadow_box
             data["shadow"] = {"frame_width": sw, "frame_height": sh, "offset": [sl + sw / 2, -(st - sh / 2)]}
-        res = sprite.godot_folder(S, base, name) if S.o.save_scene else ""
+        every, first = sprite.team_data(S, data)
+        choice, script = sprite.team_choice(S), None
+        if F.scene:
+            data["godot"] = {"scenes": [], "team_choice": choice}
+            script = godot.helper(F, data, every, first) if choice else None
         for i, d in enumerate(S.dirs):
             j, c, r, f = cell(pages, i)
             one = {"name": d[1], "angle": d[2], "picture": main[j], "hframes": c, "vframes": r, "frame": f, "collision": [list(q) for q in shapes[i]]}
@@ -390,18 +378,16 @@ def object_render(context):
                 j2, c2, r2, f2 = cell(spages, i)
                 one["shadow"] = {"picture": shad[j2], "hframes": c2, "vframes": r2, "frame": f2, "offset": data["shadow"]["offset"]}
             data["views"].append(one)
-            if S.o.save_scene:
-                for q in by_team or [None]:
-                    title = file_name(name, *([q] if q else []), *([d[1]] if n > 1 else []))
-                    output.object_scene(os.path.join(base, title + ".tscn"), res, title, {**one, "picture": one["teams"][q] if q else one["picture"]}, data["offset"], not S.smooth)
-                    files.append(title + ".tscn")
-        if S.has_team:
-            data["team_colors"] = {t.name: [[palette_io.to_hex(c) for c in r or []] for r in sprite.team_ramps(S.st, t).values()] for t in S.st.teams}
-        data["files"] = {f: output.digest(os.path.join(base, f)) for f in files}
-        write(os.path.join(base, f"{name}_object_data.json"), data)
-        notes += [x for x in S.notes if x not in notes]
+            for q in ([""] if choice or not by_team else by_team) if F.scene else ():
+                title = file_name(name, *([q] if q else []), *([d[1]] if n > 1 else []))
+                F.text(title + ".tscn", godot.object_scene(title, {**one, "picture": one["teams"][q] if q else one["picture"]}, data["offset"], not S.smooth,
+                                                           one["team_map"] if choice else None, script))
+                data["godot"]["scenes"].append(title + ".tscn")
+        data["made_from"] = sprite.made_from(context)
+        F.finish(data, godot.is_text_file)
+        notes += [x for x in S.notes + F.notes() + ([sprite.BELOW] if shad and F.scene else []) if x not in notes]
         sprite.show(context, [(cells[0][0], "")], name)
-    context.scene.studio_sprite.info = "\n".join([f"Finished in {clock(time.time() - started)}", f"Saved in {top}", f"{len(items)} captured"] + notes)
+    context.scene.studio_sprite.info = "\n".join([f"Finished in {clock(time.time() - started)}", f"{len(items)} captured"] + notes + [f"Saved in {top}"])
 
 
 def object_take(context, S):
@@ -412,16 +398,18 @@ def object_take(context, S):
     with capture.Studio(T.scene, context.view_layer, T.objs, T.cfg) as studio:
         T.super = S.super = studio.super
         T.prepare(studio)
-        v = T.view(d[2])
-        x, y = v.project(capture.world_points(studio.scene, T.objs) - T.anchor)
+        v, pts = T.view(d[2]), capture.world_points(studio.scene, T.objs)
+        x, y = v.project(pts - T.anchor)
         box = T.fit(np.array([x.min(), x.max(), y.min(), y.max()]), T.grow + T.border, False)
         part = sprite.one_shot(T, studio, v, T.anchor, box)
+    if blocks(context.scene):
+        part["shapes"] = [(sprite.on_picture(q, box), "solid") for q in [collision(T, v, pts)] if q]
     return dict(parts=[part], notes=T.notes, name=f"{name}_{d[1]}", pictures=1, label=f"{name}, view {d[1]}, {box[2]} x {box[3]} pixels, {T.tall:.2f} m tall")
 
 
 def object_files(context):
     top = sprite.root_folder(context)
-    return [os.path.join(top, n, f"{n}_object_data.json") for n, _ in chosen(context)]
+    return [(os.path.join(top, n), f"{n}_object_data.json") for n, _ in chosen(context)]
 
 
 # ---------------------------------------------------------------- icons
@@ -457,31 +445,24 @@ def icon_check(context):
 
 
 def icon_render(context):
-    items, started, notes, icons, files = chosen(context), time.time(), [], {}, []
-    top = sprite.root_folder(context)
-    os.makedirs(top, exist_ok=True)
-
-    def save(rel, a):
-        output.png(os.path.join(top, rel), a)
-        files.append(rel)
-        return rel
+    items, started, notes, icons = chosen(context), time.time(), [], {}
+    F = godot.Folder(sprite.root_folder(context), False, "icon_data.json")
     for k, (name, objs) in enumerate(items):
         yield k / len(items), f"Icon {k + 1} of {len(items)}: {name}"
         S = Setup(context, objs)
         shot = icon_shot(context, S, name)
         img, normal, tmap = S.color(S.shade(shot["ready"]))
         teams = sprite.teams_to_save(S)
-        by_team = {t: save(file_name(name, t) + ".png", sprite.in_team(S, img, tmap, r)) for t, r in teams}
-        icons[name] = {"picture": next(iter(by_team.values())) if by_team else save(file_name(name) + ".png", img)}
+        by_team = {t: F.png(file_name(name, t) + ".png", sprite.in_team(S, img, tmap, r)) for t, r in teams}
+        icons[name] = {"picture": next(iter(by_team.values())) if by_team else F.png(file_name(name) + ".png", img), "made_from": sprite.made_from(context)}
         if by_team:
             icons[name]["teams"] = by_team
         if S.o.save_normal:
-            icons[name]["normal"] = save(file_name(name, "normal") + ".png", normal)
+            icons[name]["normal"] = F.png(file_name(name, "normal") + ".png", normal)
         notes += [x for x in S.notes if x not in notes]
         sprite.show(context, [(img, "")], name)
-    join_data(os.path.join(top, "icon_data.json"), {"format": "studio_icons", "version": 1, "tool": output.TOOL, "icons": icons,
-                                                    "files": {f: output.digest(os.path.join(top, f)) for f in files}}, "icons")
-    context.scene.studio_sprite.info = "\n".join([f"Finished in {clock(time.time() - started)}", f"Saved in {top}", f"{len(files)} files"] + notes)
+    F.finish({"format": "studio_icons", "version": 1, "tool": output.TOOL, "icons": icons}, join=("icons",))
+    context.scene.studio_sprite.info = "\n".join([f"Finished in {clock(time.time() - started)}", f"{len(F.files)} files"] + notes + [f"Saved in {F.base}"])
 
 
 def icon_take(context, S):
@@ -492,7 +473,7 @@ def icon_take(context, S):
 
 
 def icon_files(context):
-    return [os.path.join(sprite.root_folder(context), "icon_data.json")]
+    return [(sprite.root_folder(context), "icon_data.json")]
 
 
 # ---------------------------------------------------------------- maps
@@ -606,7 +587,7 @@ class Layer:
         studio.slice(v)
         self.pts = capture.world_points(studio.scene, studio.shown())
         if not len(self.pts):
-            raise Problem("The Cut Line removes the whole map. Lower Cut Distance, or raise Keep Below Height")
+            raise Problem("The Cut Line removes the whole map. Lower Cut Distance, or raise Keep Below")
         studio.reach = float(np.linalg.norm(self.pts, axis=1).max())
         x, y = v.project(self.pts)
         self.box = S.fit(np.array([x.min(), x.max(), y.min(), y.max()]), S.grow + 1, False)
@@ -733,9 +714,8 @@ def title(key):
 def settings_code(L, extra):
     """Changes when anything about the picture changes. An unfinished map only carries on when it is still the same."""
     S = L.S
-    d = style.to_dict(S.scene)
-    d.pop("tools", None)
-    h = hashlib.sha1(json.dumps([d, extra, L.box, S.look, S.p.background, sorted(S.sections),
+    d = style.to_dict(S.scene, tools=False)
+    h = hashlib.sha1(json.dumps([d, S.cfg.get("hdri"), extra, L.box, S.look, S.p.background, sorted(S.sections),
                                  [(str(k), v["mode"], v["base"], v["ramp"], v["shift"], v["textured"], v["glow"]) for k, v in S.mats.items()]], default=str).encode())
     h.update(np.rint(L.pts * 1000).astype(np.int64).tobytes())
     return h.hexdigest()
@@ -747,7 +727,8 @@ def map_render(context):
         yield from spin_render(context)
         return
     name, base = sprite.default_name(context), sprite.base_folder(context)
-    chunk, started, notes, files, saved = int(m.chunk), time.time(), [], [], []
+    F = godot.Folder(base, m.save_scene, f"{name}_map_data.json")
+    chunk, started, notes, saved = int(m.chunk), time.time(), [], []
     half = os.path.join(base, "unfinished")
     os.makedirs(half, exist_ok=True)
     open(os.path.join(half, ".gdignore"), "a").close()
@@ -804,13 +785,9 @@ def map_render(context):
                 if not img[..., 3].any():
                     continue
                 rel = file_name(name, *tag, *([str(c), str(r)] if len(grid) > 1 else [])) + ".png"
-                output.png(os.path.join(base, rel), img)
-                files.append(rel)
-                one = {"picture": rel, "x": int(l + x), "y": int(-(t - y)), "width": cw, "height": ch}
+                one = {"picture": F.png(rel, img), "x": int(l + x), "y": int(-(t - y)), "width": cw, "height": ch}
                 if m.save_normal:
-                    one["normal"] = rel[:-4] + "_normal.png"
-                    output.png(os.path.join(base, one["normal"]), nor)
-                    files.append(one["normal"])
+                    one["normal"] = F.png(rel[:-4] + "_normal.png", nor)
                 pictures.append(one)
                 sprite.show(context, [(small(img), "")], f"{name}_{c}_{r}")
         speed = 1.0 if L.key == "MAIN" else {"FAR": m.speed_far, "MIDDLE": m.speed_middle, "NEAR": m.speed_near}[L.key]
@@ -823,26 +800,19 @@ def map_render(context):
             "camera_tilt_degrees": round(style.tilt(S.st), 3), "view_angle": m.turn, "ground_scale_y": round(flat, 6),
             "origin": "The point 0, 0, 0 in Blender is at 0, 0", "layers": saved}
     if m.save_scene:
-        res, walls = sprite.godot_folder(S, base, name), map_walls(context, next((L for L in todo if L.key == "MAIN"), todo[0]))
+        walls = map_walls(context, next((L for L in todo if L.key == "MAIN"), todo[0]))
         if walls:
             data["collision"] = [{"points": p, "kind": k} for p, k in walls]
             S.notes.append(f"{len(walls)} collision shape{'s' if len(walls) != 1 else ''}")
-        output.map_scene(os.path.join(base, file_name(name) + ".tscn"), res, file_name(name), saved, not S.smooth, S.st.view == "SIDE", walls)
-        files.append(file_name(name) + ".tscn")
-    old = os.path.join(base, f"{name}_map_data.json")
-    try:                                                                # pictures of an earlier, larger version of this map
-        with open(old, encoding="utf-8") as fh:
-            for f in set(json.load(fh).get("files", {})) - set(files):
-                if os.path.isfile(os.path.join(base, f)):
-                    os.remove(os.path.join(base, f))
-    except (OSError, ValueError):
-        pass
-    data["files"] = {f: output.digest(os.path.join(base, f)) for f in files}
-    write(old, data)
+        F.text(file_name(name) + ".tscn", godot.map_scene(file_name(name), saved, not S.smooth, walls))
+        data["godot"] = {"scenes": [file_name(name) + ".tscn"]}
+    data["made_from"] = sprite.made_from(context)
+    F.finish(data, lambda f: f.endswith(".png"))                        # pictures of an earlier, larger version of this map are removed
+    S.notes += F.notes()
     shutil.rmtree(half, ignore_errors=True)
     n = sum(len(x["pictures"]) for x in saved)
-    p.info = "\n".join([f"Finished in {clock(time.time() - started)}", f"Saved in {base}", f"{n} picture{'s' if n != 1 else ''}, {all_pieces} pieces rendered"]
-                       + ([f"{carried} pieces were already done from last time"] if carried else []) + notes + S.notes)
+    p.info = "\n".join([f"Finished in {clock(time.time() - started)}", f"{n} picture{'s' if n != 1 else ''}, {all_pieces} pieces rendered"]
+                       + ([f"{carried} pieces were already done from last time"] if carried else []) + notes + S.notes + [f"Saved in {base}"])
 
 
 def small(img, most=384):
@@ -872,11 +842,17 @@ def map_take(context, S):
             parts.append(sprite.one_shot(L.S, studio, v, L.S.anchor, (int(x) - 120, int(y) + 90, 240, 180),
                                          "Real pixels, at the 3D cursor" if inside else "Real pixels, in the middle"))
     S.super = L.S.super
+    if blocks(context.scene):
+        L.S.ppm = real
+        L.view = L.S.view(L.S.dirs[0][2])
+        walls = map_walls(context, L)
+        for part in parts:
+            part["shapes"] = [(sprite.on_picture(q, part["box"], part["ppm"] / real), kind) for q, kind in walls]
     return dict(parts=parts, notes=notes + L.S.notes, name="close_up" if len(parts) > 1 else "map", pictures=len(parts), label=f"{full[2]:,} x {full[3]:,} pixels in total")
 
 
 def map_files(context):
-    return [os.path.join(sprite.base_folder(context), f"{sprite.default_name(context)}_map_data.json")]
+    return [] if context.scene.studio_map.make == "SPIN" else [(sprite.base_folder(context), f"{sprite.default_name(context)}_map_data.json")]
 
 
 # ---------------------------------------------------------------- spin video
@@ -940,7 +916,7 @@ def spin_render(context):
         output.video(path, tmp, n, m.spin_fps, 1080, high * (1080 // wide))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    p.info = "\n".join([f"Finished in {clock(time.time() - started)}", f"Saved in {base}", f"Video: {os.path.basename(path)}"] + S.notes)
+    p.info = "\n".join([f"Finished in {clock(time.time() - started)}", f"Video: {os.path.basename(path)}"] + S.notes + [f"Saved in {base}"])
 
 
 # ---------------------------------------------------------------- buttons
@@ -966,7 +942,7 @@ class ST_OT_items_tick(bpy.types.Operator):
 
 
 class ST_OT_cut_floor(bpy.types.Operator):
-    """Sets Keep Below Height just above the 3D cursor. Shift + right-click on your floor first, to put the cursor there"""
+    """Sets Keep Below just above the 3D cursor. Shift + right-click on your floor first, to put the cursor there"""
     bl_idname, bl_label = "studio.cut_floor", "Set From 3D Cursor"
 
     def execute(self, context):
@@ -975,6 +951,6 @@ class ST_OT_cut_floor(bpy.types.Operator):
 
 
 JOBS["OBJECT"] = dict(check=object_check, render=object_render, take=object_take, files=object_files, label="Render Objects")
-JOBS["ICON"] = dict(check=icon_check, render=icon_render, take=icon_take, files=icon_files, label="Render Icons")
+JOBS["ICON"] = dict(check=icon_check, render=icon_render, take=icon_take, files=icon_files, items=chosen, label="Render Icons")
 JOBS["MAP"] = dict(check=map_check, render=map_render, take=map_take, files=map_files, label="Render Map")
 CLASSES = (ST_Item, ST_Place, ST_Object, ST_Icon, ST_Map, ST_OT_item_show, ST_OT_items_tick, ST_OT_cut_floor)

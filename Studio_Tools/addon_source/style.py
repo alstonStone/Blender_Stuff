@@ -6,7 +6,7 @@ import re
 import bpy
 from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty,
                        StringProperty)
-from . import palette_io, pixels
+from . import hdri, palette_io, pixels
 
 PATH_OPTIONS = {"PATH_SUPPORTS_BLEND_RELATIVE"}
 TOOLS = {}          # tool name -> (function that finds its settings, [(json key, property name)])
@@ -16,6 +16,50 @@ RENAMED = []       # functions told when a palette section gets a new name
 
 def safe(name):
     return re.sub(r"[^\w .\-]+", "_", name).strip(" .") or "untitled"
+
+
+# ---------------------------------------------------------------- where things are
+def godot_root(folder):
+    """The folder with project.godot in it, at or above this one."""
+    p = os.path.abspath(folder)
+    while not os.path.isfile(os.path.join(p, "project.godot")):
+        up = os.path.dirname(p)
+        if up == p:
+            return None
+        p = up
+    return p
+
+
+def full_path(v, st):
+    """A folder setting as a full path. // means beside the Blender file, or beside the style as long as the Blender file isn't saved."""
+    if v.startswith("//") and not bpy.data.filepath:
+        return os.path.normpath(os.path.join(os.path.dirname(st.path), v[2:])) if st.path else ""
+    return os.path.normpath(bpy.path.abspath(v)) if v else ""
+
+
+def project(st):
+    """The Godot project of this game, or None. Found by itself when the style file is inside it."""
+    if st.project:
+        p = full_path(st.project, st)
+        return godot_root(p) or (p if os.path.isdir(p) else None) if p else None
+    return godot_root(os.path.dirname(st.path)) if st.path else None
+
+
+def save_folder(p, st):
+    """Where a tool saves, as a full path. Without a choice it is a folder in the Godot project. Empty when nothing is known yet."""
+    if p.folder:
+        return full_path(p.folder, st)
+    top = project(st) or os.path.dirname(bpy.data.filepath) or os.path.dirname(st.path)
+    return os.path.join(top, p.home) if top else ""
+
+
+def settle_folder(p, st):
+    """Files from version 3.3 always name a folder. If it is the one the tool picked by itself, leave the choice to the tool again."""
+    full = full_path(p.folder, st)
+    if full and os.path.basename(full).lower() == p.home:
+        top = godot_root(full)
+        if not top or top == project(st) and os.path.dirname(full) == top:
+            p.folder = ""
 
 
 def get(context_or_scene):
@@ -44,6 +88,8 @@ RECOLORS = [("ORIGINAL", "Original", "Keep the model's own colors"),
             ("ONE_RAMP", "One Ramp for Everything", "The whole picture uses a single section, like an old handheld game")]
 OUTLINES = [("NONE", "None", "No lines"), ("DARK", "Dark", "Lines in one dark color"),
             ("TINTED", "Tinted", "Lines use a darker shade of the part they surround")]
+LIGHTS = [("SUN", "Sun", "A sun and soft light from everywhere. You set every part yourself"),
+          ("HDRI", "HDRI", "A panorama picture of a real place lights the model")]
 RENDERERS = [("CYCLES", "Cycles", "Accurate light and shadow. Tested the most"),
              ("EEVEE", "EEVEE", "Uses your graphics card. Can be faster, with less accurate shadows")]
 SIZES = [(str(n), f"{n} x {n}", t) for n, t in ((2048, "Safe for very old phones"), (4096, "Safe for phones and computers"),
@@ -294,6 +340,8 @@ class ST_Style(bpy.types.PropertyGroup):
     path: StringProperty()
     stamp: StringProperty()
     palette_file: StringProperty()
+    project: P(StringProperty, "Godot Project", "The folder of your Godot project. Found by itself when your style file is inside it. "
+               "Finished files go into it, sorted into folders such as sprites and maps", subtype="DIR_PATH", options=set(PATH_OPTIONS))
     game_name: P(StringProperty, "Game Name", "The name of your game. Also used for the name of the palette file", default="My Game")
 
     view: P(EnumProperty, "View", "How the game's camera looks at the world", items=VIEWS, default="TOP_DOWN")
@@ -304,10 +352,14 @@ class ST_Style(bpy.types.PropertyGroup):
     ppm_choice: P(EnumProperty, "Pixels", "How many pixels 1 meter takes up. Use one value for the whole game", items=PPM, default="32")
     ppm_custom: P(IntProperty, "Pixels per Meter", "Your own number of pixels for 1 meter", default=48, min=1, max=1024)
 
+    light_from: P(EnumProperty, "Light From", "Where the light comes from", items=LIGHTS, default="SUN")
+    hdri_file: P(StringProperty, "HDRI", "The panorama picture that lights the model", subtype="FILE_PATH", options=set(PATH_OPTIONS))
+    hdri_turn: P(FloatProperty, "Turn", "Turns the light around the model, so its brightest spot comes from another side", default=0, min=-180, max=180, precision=0, step=500)
+    hdri_bright: P(FloatProperty, "Brightness", "Higher = brighter. Every HDRI starts about as bright as the default sun", default=1, min=.25, max=4, precision=2, step=5)
     sun_strength: P(FloatProperty, "Sun Strength", "Higher = brighter lit sides and stronger contrast with the shadows", default=2.2, min=0, max=20)
     sun_color: P(FloatVectorProperty, "Sun Color", "The color of the sunlight. A Ramp ignores it, because its colors come from your palette",
                  subtype="COLOR", size=3, min=0, max=1, default=(1, 1, 1))
-    sun_softness: P(FloatProperty, "Shadow Softness", "0 = shadows with hard edges. Higher = softer edges, and slower renders", default=0, min=0, max=90)
+    sun_softness: P(FloatProperty, "Softness", "0 = shadows with hard edges. Higher = softer edges, and slower renders", default=0, min=0, max=90)
     elev_top: P(FloatProperty, "Sun Height", "Low = long shadows and lit sides. High = short shadows and lit tops", default=40, min=5, max=90)
     dir_top: P(FloatProperty, "Sun Direction", "Where the light comes from on screen. Negative = from the left, positive = from the right", default=-35, min=-180, max=180)
     elev_side: P(FloatProperty, "Sun Height", "Low = lit fronts. High = lit tops", default=40, min=5, max=90)
@@ -341,6 +393,8 @@ class ST_Style(bpy.types.PropertyGroup):
                   "2 = also a second color, such as trim. This isn't the number of teams", default=2, min=1, max=MAX_TEAM, update=_on_slots)
     teams: CollectionProperty(type=ST_Team)
 
+    scripts: P(BoolProperty, "Helper Scripts", "Godot scenes come with a small script when it helps: it turns characters the way they walk, adds a Team choice, and opens roofs. "
+               "Off = no code at all, so you write your own. Counts for your whole game", default=True)
     renderer: P(EnumProperty, "Renderer", "The Blender renderer every tool uses", items=RENDERERS, default="EEVEE")
     samples: P(IntProperty, "Quality", "Used by the Smooth look and by soft shadows. Higher = less grain, but slower", default=64, min=1, max=4096)
     max_size: P(EnumProperty, "Largest Picture", "Bigger sheets are split into several pictures", items=SIZES, default="4096")
@@ -408,8 +462,9 @@ FIELDS = [("game_name", "game_name"), ("view", "view"), ("top_down.camera_tilt_d
           ("side_view.camera_tilt_degrees", "tilt_side"), ("side_view.sun_elevation_degrees", "elev_side"),
           ("side_view.sun_direction_degrees", "dir_side"), ("light.sun_strength", "sun_strength"), ("light.sun_color", "sun_color"),
           ("light.shadow_softness_degrees", "sun_softness"), ("light.ambient_strength", "ambient"), ("light.ambient_color", "ambient_color"),
-          ("light.fill_strength", "fill"), ("light.rim_strength", "rim"), ("color_limit", "color_limit"),
-          ("team_colors.per_character", "team_slots"), ("renderer", "renderer"), ("render_quality", "samples"),
+          ("light.fill_strength", "fill"), ("light.rim_strength", "rim"),
+          ("light.source", "light_from"), ("light.hdri_turn_degrees", "hdri_turn"), ("light.hdri_brightness", "hdri_bright"), ("color_limit", "color_limit"),
+          ("team_colors.per_character", "team_slots"), ("godot_helper_scripts", "scripts"), ("renderer", "renderer"), ("render_quality", "samples"),
           ("max_picture_size", "max_size"), ("look.name", "look_name")] + [("look." + k, k) for k in LOOK_KEYS]
 OLD = {"camera_tilt_degrees": "tilt_top", "floor_shape": "floor_shape", "sun_strength": "sun_strength",
        "sun_elevation_degrees": "elev_top", "sun_direction_degrees": "dir_top", "ambient_strength": "ambient"}
@@ -455,7 +510,7 @@ def assign(target, attr, v):
         print(f"Studio Tools: skipped '{attr}' in the style file, because {v!r} is not a valid value")
 
 
-def to_dict(scene):
+def to_dict(scene, tools=True):
     st = scene.studio_style
     d = {"format": "art_style", "version": 2, "pixels_per_meter": ppm(st)}
     if d["pixels_per_meter"].is_integer():
@@ -463,6 +518,7 @@ def to_dict(scene):
     for key, attr in FIELDS:
         put(d, key, plain(getattr(st, attr)))
     d["max_picture_size"], d["color_limit"] = int(st.max_size), int(st.color_limit)
+    d["light"]["hdri_file"] = store_path(full_path(st.hdri_file, st), st)
     # the names the first versions of the tools used, for the view in use
     d.update(camera_tilt_degrees=plain(tilt(st)), floor_shape=st.floor_shape, sun_strength=plain(st.sun_strength),
              sun_elevation_degrees=plain(sun(st)[0]), sun_direction_degrees=plain(sun(st)[1]), ambient_strength=plain(st.ambient))
@@ -471,21 +527,25 @@ def to_dict(scene):
     d["palette_sections"] = [{"name": s.name, "dark_to_light": s.sort, "colors": [palette_io.to_hex(c) for c in ramp(s)]} for s in st.sections]
     d["palette_file"] = st.palette_file
     d["team_colors"]["teams"] = [{"name": t.name, "sections": [p.ramp for p in t.picks[:st.team_slots]], "save": t.use} for t in st.teams]
+    if not tools:
+        return d
+    d["godot_project"] = store_path(full_path(st.project, st), st)
     d["tools"] = {}
     for tool, (find, fields) in TOOLS.items():
         p = find(scene)
         d["tools"][tool] = {}
         for key, attr in fields:
             v = getattr(p, attr)
-            if p.bl_rna.properties[attr].subtype == "DIR_PATH":
-                v = store_path(v, st)
+            if attr == "folder":                                       # version 3.3 needs a folder here
+                v, d["tools"][tool]["folder_automatic"] = store_path(save_folder(p, st), st), not v
             put(d["tools"][tool], key, plain(v))
     return d
 
 
-def store_path(v, st):
-    """Folders are saved relative to the style file, so the project can move between computers."""
-    full = bpy.path.abspath(v) if v else ""
+def store_path(full, st):
+    """Files and folders are saved relative to the style file, so the project can move between computers."""
+    if os.name != "nt" and re.match(r"[A-Za-z]:[\\/]", full):
+        return full                                                    # chosen on a Windows computer, so leave it for that one
     if full and st.path:
         try:
             return os.path.relpath(full, os.path.dirname(st.path)).replace("\\", "/")
@@ -516,7 +576,10 @@ def ensure(scene):
         fit_teams(st)
         if st.ready and not st.made and not st.is_property_set("renderer"):
             st.renderer = "CYCLES"                                     # what this style used before version 3.3 changed the default
-        st.ready, st.made = True, "3.3"
+        if st.ready and [int(v) for v in re.findall(r"\d+", st.made)[:2]] < [3, 4]:
+            for find, _ in TOOLS.values():
+                settle_folder(find(scene), st)
+        st.ready, st.made = True, "3.4"
         for fn in SLOTS:
             fn(scene)
 
@@ -524,7 +587,12 @@ def ensure(scene):
 def from_dict(scene, d, folder=""):
     st = scene.studio_style
     with quiet():
-        old = int(d.get("version", 1)) < 2
+        old, st.made = int(d.get("version", 1)) < 2, "3.4"
+        st.project = beside(d.get("godot_project") or "", folder)
+        st.hdri_file = beside(pick(d, "light.hdri_file") or "", folder, "")
+        for key, attr in FIELDS:                                       # choices that older files don't have yet
+            if attr in ("light_from", "hdri_turn", "hdri_bright", "scripts") and pick(d, key) is None:
+                st.property_unset(attr)
         if "renderer" not in d:
             st.renderer = "CYCLES"                                     # files from before the choice existed
         if old:
@@ -578,11 +646,22 @@ def from_dict(scene, d, folder=""):
             p = find(scene)
             for key, attr in fields:
                 v = pick(d, f"tools.{tool}.{key}")
-                if v and p.bl_rna.properties[attr].subtype == "DIR_PATH" and folder and not os.path.isabs(v):
-                    v = os.path.normpath(os.path.join(folder, v)) + os.sep
-                assign(p, attr, v)
+                if attr != "folder":
+                    assign(p, attr, v)
+                elif v is not None:
+                    auto = pick(d, f"tools.{tool}.folder_automatic")
+                    p.folder = "" if auto else beside(v, folder)
+                    if auto is None:                                   # from before version 3.4
+                        settle_folder(p, st)
         ensure(scene)
         st.dirty = False
+
+
+def beside(v, folder, end=os.sep):
+    """A path from the style file as a full path."""
+    if not v or not folder or os.path.isabs(v) or re.match(r"[A-Za-z]:", v):
+        return v
+    return os.path.normpath(os.path.join(folder, v)) + end
 
 
 def sort_into_sections(colors):
@@ -607,6 +686,8 @@ def save(scene, path):
     path = os.path.abspath(bpy.path.abspath(path))
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with quiet():
+        if st.light_from == "HDRI":
+            st.hdri_file = hdri.adopt(full_path(st.hdri_file, st), path)[0]
         st.path = path
         colors = [(s.name, ramp(s)) for s in st.sections if len(s.colors)]
         if colors:

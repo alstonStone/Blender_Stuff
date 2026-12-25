@@ -1,6 +1,6 @@
 """Studio Tools: turn 3D models into 2D game art with one shared style."""
 import bpy
-from . import building, effect, exr, ground, kinds, live, output, palette, palette_io, panels, pixels, shapes, sprite, style, style_ui, ui  # noqa: F401
+from . import building, effect, exr, godot, ground, hdri, kinds, live, output, palette, palette_io, panels, pixels, shapes, sprite, style, style_ui, ui  # noqa: F401
 
 MODULES = (style, ui, style_ui, palette, sprite, kinds, building, ground, effect, panels, live)
 GROUPS = (("studio_style", style.ST_Style), ("studio_sprite", sprite.ST_Sprite), ("studio_object", kinds.ST_Object), ("studio_icon", kinds.ST_Icon),
@@ -24,7 +24,8 @@ def register():
             bpy.utils.register_class(c)
     for name, group in GROUPS:
         setattr(bpy.types.Scene, name, bpy.props.PointerProperty(type=group))
-    bpy.types.WindowManager.studio_live = live.PROP
+    bpy.types.WindowManager.studio_live, bpy.types.WindowManager.studio_shapes = live.PROP, live.SHAPES
+    bpy.types.WindowManager.studio_more = bpy.props.PointerProperty(type=ui.ST_More)
     bpy.app.handlers.load_post.append(_opened)
     style.forget_history()
 
@@ -34,7 +35,7 @@ def unregister():
         bpy.app.handlers.load_post.remove(_opened)
     live.stop()
     ui.close()
-    del bpy.types.WindowManager.studio_live
+    del bpy.types.WindowManager.studio_live, bpy.types.WindowManager.studio_shapes, bpy.types.WindowManager.studio_more
     for name, _ in GROUPS:
         delattr(bpy.types.Scene, name)
     for m in reversed(MODULES):

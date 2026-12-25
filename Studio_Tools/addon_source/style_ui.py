@@ -4,7 +4,7 @@ import os
 import bpy
 from bpy.props import StringProperty
 from bpy_extras.io_utils import ExportHelper, ImportHelper
-from . import style, ui
+from . import godot, hdri, sprite, style, ui
 
 
 def redraw(context):
@@ -199,6 +199,55 @@ class ST_MT_lights(bpy.types.Menu):
             self.layout.operator("studio.light", text=n).preset = n
 
 
+class ST_OT_light_sun(bpy.types.Operator):
+    """Light from a sun, with soft light from everywhere. You set every part yourself"""
+    bl_idname, bl_label = "studio.light_sun", "Sun"
+
+    def execute(self, context):
+        context.scene.studio_style.light_from = "SUN"
+        return {"FINISHED"}
+
+
+class ST_OT_light_hdri(bpy.types.Operator, ImportHelper):
+    """Light from an HDRI, a panorama picture of a real place. A copy is kept in a folder named hdri beside your style file"""
+    bl_idname, bl_label = "studio.light_hdri", "Choose HDRI"
+    filter_glob: StringProperty(default="*.hdr;*.exr", options={"HIDDEN"})
+    display_type: bpy.props.EnumProperty(items=[("T", "Pictures", "", 0, 3)], options={"HIDDEN"})      # show small pictures in the file window
+    again: bpy.props.BoolProperty(options={"HIDDEN", "SKIP_SAVE"})
+
+    @classmethod
+    def description(cls, context, properties):
+        return "Choose another HDRI file" if properties.again else cls.__doc__
+
+    def invoke(self, context, event):
+        st = context.scene.studio_style
+        now = style.full_path(st.hdri_file, st)
+        if not self.again and os.path.isfile(now):
+            self.filepath = now
+            return self.execute(context)
+        home = os.path.dirname(st.path or bpy.data.filepath)
+        folder = next((f for f in (os.path.join(home, "hdri"), home) if home and os.path.isdir(f)), os.path.expanduser("~"))
+        self.filepath = os.path.join(folder, "")
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
+
+    def execute(self, context):
+        st = context.scene.studio_style
+        if not os.path.isfile(self.filepath) or not self.filepath.lower().endswith((".hdr", ".exr")):
+            self.report({"ERROR"}, "Choose a file that ends in .hdr or .exr")
+            return {"CANCELLED"}
+        try:
+            hdri.analyse(self.filepath)
+        except (RuntimeError, ValueError, OSError):
+            self.report({"ERROR"}, "Blender can't read that file as an HDRI")
+            return {"CANCELLED"}
+        st.hdri_file, problem = hdri.adopt(self.filepath, st.path)
+        st.light_from = "HDRI"
+        if problem:
+            self.report({"WARNING"}, f"The HDRI stays where it is, because it couldn't be copied: {problem}")
+        return {"FINISHED"}
+
+
 class ST_OT_team_add(bpy.types.Operator):
     """Add a team"""
     bl_idname, bl_label = "studio.team_add", "Add Team"
@@ -222,6 +271,28 @@ class ST_OT_team_remove(bpy.types.Operator):
         if len(st.teams) > 1:
             st.teams.remove(self.index)
             style.changed(st, context)
+        return {"FINISHED"}
+
+
+class ST_OT_teams_update(bpy.types.Operator):
+    """Put the teams and colors above into every character and object you already rendered, without rendering again. For scenes that have a Team choice"""
+    bl_idname, bl_label = "studio.teams_update", "Update Teams in Godot"
+
+    def execute(self, context):
+        sc, st = context.scene, context.scene.studio_style
+        top = style.project(st)
+        folders = [top] if top else {style.save_folder(p, st) for p in (sc.studio_sprite, sc.studio_object)}
+        teams = [(t.name, sprite.team_ramps(st, t)) for t in st.teams]
+        try:
+            got = [godot.update_teams(f, teams) for f in folders if os.path.isdir(f)]
+        except OSError as e:
+            self.report({"ERROR"}, f"Could not update the teams: {e}")
+            return {"CANCELLED"}
+        done, left = (sum(g[i] for g in got) for i in (0, 1))
+        text = f"Updated {done} scene{'s' if done != 1 else ''}" if done else "Found no scene with a Team choice"
+        if left:
+            text += f". {left} need{'s' if left == 1 else ''} a new render first, with Godot Scene, Helper Scripts and Team Color Maps on"
+        self.report({"INFO"} if done else {"WARNING"}, text)
         return {"FINISHED"}
 
 
@@ -250,6 +321,10 @@ class ST_PT_style(_Style, bpy.types.Panel):
         L.prop(st, "ppm_choice")
         if st.ppm_choice == "CUSTOM":
             L.prop(st, "ppm_custom")
+        top = style.project(st)
+        L.prop(st, "project", placeholder=os.path.basename(top) if top else "None found")
+        if st.project and not (top and os.path.isfile(os.path.join(top, "project.godot"))):
+            L.label(text="No project.godot in that folder", icon="ERROR")
 
 
 class _Child(_Style):
@@ -280,24 +355,22 @@ class ST_PT_look(_Child, bpy.types.Panel):
             L.prop_search(st, "one_ramp", st, "sections")
         if st.look_type == "SMOOTH" and st.recolor in ("RAMP", "ONE_RAMP"):
             L.label(text="Smooth uses Original or Closest", icon="INFO")
-        c = L.column(heading="Outline")
-        c.prop(st, "outline", text="")
-        if st.outline != "NONE":
-            c.prop(st, "outer")
-            c.prop(st, "lines")
-            if st.outer:
-                L.prop(st, "thickness")
-            if st.outline == "DARK":
-                L.prop(st, "auto_dark")
-                if not st.auto_dark:
+        L.prop(st, "outline")
+        dots = st.look_type == "PIXEL" and st.bands not in ("-1", "1")
+        if dots:
+            L.prop(st, "dither")
+            if st.dither:
+                L.prop(st, "dither_amount", text="Strength", slider=True)
+        lines = st.outline != "NONE"
+        hidden = (("outer", "lines") if lines else ()) + (("thickness",) if lines and st.outer else ()) + (("auto_dark",) if st.outline == "DARK" else ())
+        hidden += ("cleanup", "balance") if st.look_type == "PIXEL" else ()
+        known = st.look_name in style.LOOKS or st.look_name in st.custom_looks
+        if hidden and ui.more(L, context, "look", ui.changed(st, hidden, style.look_values(st, st.look_name) if known else None)):
+            names = {"outer": "Line Outside", "lines": "Lines Between Parts", "thickness": "Line Thickness"}
+            for n in hidden:
+                L.prop(st, n, slider=n == "balance", **({"text": names[n]} if n in names else {}))
+                if n == "auto_dark" and not st.auto_dark:
                     L.prop(st, "dark_color")
-        if st.look_type == "PIXEL":
-            L.prop(st, "cleanup")
-            if st.bands not in ("-1", "1"):
-                L.prop(st, "dither")
-                if st.dither:
-                    L.prop(st, "dither_amount", text="Strength", slider=True)
-            L.prop(st, "balance", slider=True)
 
 
 class ST_PT_light(_Child, bpy.types.Panel):
@@ -306,6 +379,21 @@ class ST_PT_light(_Child, bpy.types.Panel):
 
     def draw(self, context):
         L, st = self.layout, context.scene.studio_style
+        real = st.light_from == "HDRI"
+        r = L.row(align=True)
+        r.operator("studio.light_sun", icon="LIGHT_SUN", depress=not real)
+        r.operator("studio.light_hdri", text="HDRI", icon="WORLD", depress=real)
+        if real:
+            file = style.full_path(st.hdri_file, st)
+            r = L.row(align=True)
+            r.label(text=os.path.basename(file) if os.path.isfile(file) else f"Not found: {os.path.basename(file)}", icon="IMAGE_DATA" if os.path.isfile(file) else "ERROR")
+            r.operator("studio.light_hdri", text="", icon="FILE_FOLDER").again = True
+            L.use_property_split, L.use_property_decorate = True, False
+            L.prop(st, "hdri_turn")
+            L.prop(st, "hdri_bright", slider=True)
+            if st.look_type == "SMOOTH" and st.renderer == "CYCLES":
+                L.label(text="Looks grainy? Try EEVEE under Rendering", icon="INFO")
+            return
         L.menu("ST_MT_lights", icon="LIGHT_SUN")
         L.use_property_split, L.use_property_decorate = True, False
         side = "side" if st.view == "SIDE" else "top"
@@ -313,14 +401,12 @@ class ST_PT_light(_Child, bpy.types.Panel):
         c.prop(st, "dir_" + side)
         c.prop(st, "elev_" + side)
         c.prop(st, "sun_strength")
-        c.prop(st, "sun_softness")
-        c.prop(st, "sun_color")
-        c = L.column(align=True)
         c.prop(st, "ambient")
-        c.prop(st, "ambient_color")
-        c = L.column(align=True)
-        c.prop(st, "fill")
-        c.prop(st, "rim")
+        hidden = ("sun_softness", "sun_color", "ambient_color", "fill", "rim")
+        if ui.more(L, context, "light", ui.changed(st, hidden)):
+            c = L.column(align=True)
+            for n in hidden:
+                c.prop(st, n)
 
 
 class ST_PT_teams(_Child, bpy.types.Panel):
@@ -338,8 +424,10 @@ class ST_PT_teams(_Child, bpy.types.Panel):
             if len(st.teams) > 1:
                 r.operator("studio.team_remove", text="", icon="X").index = i
             for k, p in enumerate(t.picks[:st.team_slots]):
-                b.prop_search(p, "ramp", st, "sections", text=("Main Color", "Second Color", "Third Color")[k] if k < 3 else f"Color {k + 1}")
+                b.prop_search(p, "ramp", st, "sections", text=sprite.NTH[k])
         L.operator("studio.team_add", icon="ADD")
+        if st.scripts:
+            L.operator("studio.teams_update", icon="FILE_REFRESH")
 
 
 class ST_PT_output(_Child, bpy.types.Panel):
@@ -356,5 +444,5 @@ class ST_PT_output(_Child, bpy.types.Panel):
 
 
 CLASSES = (ST_OT_style_new, ST_OT_style_open, ST_OT_style_reload, ST_OT_style_save_as, ST_OT_style_save, ST_OT_look, ST_OT_look_save,
-           ST_OT_look_remove, ST_MT_looks, ST_OT_light, ST_MT_lights, ST_OT_team_add, ST_OT_team_remove, ST_PT_style, ST_PT_look,
+           ST_OT_look_remove, ST_MT_looks, ST_OT_light, ST_MT_lights, ST_OT_light_sun, ST_OT_light_hdri, ST_OT_team_add, ST_OT_team_remove, ST_OT_teams_update, ST_PT_style, ST_PT_look,
            ST_PT_light, ST_PT_teams, ST_PT_output)

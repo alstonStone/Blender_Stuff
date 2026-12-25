@@ -1,16 +1,13 @@
 """The Capture tab: what every kind of capture shares, and characters."""
-import datetime
-import json
 import math
 import os
-import shutil
 import time
 import bpy
 import numpy as np
 from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty,
                        PointerProperty, StringProperty)
 from bpy_extras.io_utils import ExportHelper, ImportHelper
-from . import capture, output, palette_io, pixels, style, ui
+from . import capture, godot, hdri, output, pixels, style, ui
 from .style import P
 
 DIRS16 = ["S", "SSE", "SE", "ESE", "E", "ENE", "NE", "NNE", "N", "NNW", "NW", "WNW", "W", "WSW", "SW", "SSW"]
@@ -70,10 +67,23 @@ def _relist(self, context):
     refresh(context)
 
 
+def directions(sc):
+    """How many directions this kind of capture has."""
+    p = sc.studio_sprite
+    if p.kind == "CHARACTER":
+        return (2 if p.sides == "BOTH" else 1) if sc.studio_style.view == "SIDE" else int(p.count)
+    return int(sc.studio_object.count) if p.kind == "OBJECT" else 1
+
+
+def _on_view(self, context):
+    n = directions(self.id_data)
+    v = n if self.view_dir < 1 else 1 if self.view_dir == n + 1 else min(self.view_dir, n)
+    if v != self.view_dir:
+        self.view_dir = v
+
+
 def _on_team(self, context):
     make_room(self.id_data)
-    if int(self.team):
-        self.open = True
 
 
 def make_room(scene):
@@ -109,6 +119,7 @@ class ST_Mat(bpy.types.PropertyGroup):
 
 
 class ST_Sprite(bpy.types.PropertyGroup):
+    home = "sprites"                                              # the folder inside the Godot project
     kind: EnumProperty(name="Capture", items=KINDS, default="CHARACTER", description="What you are capturing. The settings below change to match")
     show_team: IntProperty(name="Show Team", default=0, min=0, description="The team shown in the preview")
 
@@ -121,19 +132,20 @@ class ST_Sprite(bpy.types.PropertyGroup):
             default=1, min=1, max=60, update=_stale)
     motion: P(EnumProperty, "Movement", "What to do with animations that travel away from where they start", items=MOTION, default="KEEP", update=_stale)
     anchor: P(EnumProperty, "Anchor", "The point that stays put, normally where the model touches the ground", items=ANCHORS, default="ROOT", update=_stale)
-    save_tres: P(BoolProperty, "SpriteFrames (.tres)", "A file AnimatedSprite2D can use directly, with every animation named and timed", default=True, update=_stale)
+    save_tres: P(BoolProperty, "Godot Scene", "A folder with a ready-made scene to drag into your player. Every animation is named and timed, and the feet stand on the right spot. "
+                 "Off = only the pictures, to set up yourself", default=True, update=_stale)
     save_normal: P(BoolProperty, "Normal Maps", "Extra sheets that let torches and spells in Godot light the correct side of the sprite", default=True, update=_stale)
     save_map: P(BoolProperty, "Team Color Maps", "Extra sheets that mark the team parts, so Godot can change team colors while the game runs. Only made when a material is a team part",
                 default=True, update=_stale)
-    save_teams: P(BoolProperty, "Sheet per Team", "Save finished sheets for every team you tick, from one render. Each team also gets its own SpriteFrames file", default=False, update=_stale)
+    save_teams: P(BoolProperty, "Sheet per Team", "Save finished sheets for every team you tick, from one render. Each team gets its own scene, unless the scene has a Team choice",
+                  default=False, update=_stale)
     save_shadow: P(BoolProperty, "Ground Shadows", "The model's shadow on the ground, as separate sheets to draw underneath", default=False, update=_stale)
     shadow_strength: P(FloatProperty, "Shadow Strength", "How dark the ground shadow is", default=.4, min=.05, max=1, update=_stale)
     save_frames: P(BoolProperty, "Single Frames", "Also save every frame as its own picture", default=False, update=_stale)
     save_gif: P(BoolProperty, "Preview GIF", "Also save a small moving preview of each animation", default=True, update=_stale)
-    folder: P(StringProperty, "Save To", "Folder for finished sprites. A folder inside your Godot project works best", subtype="DIR_PATH", default="//sprites/",
+    folder: P(StringProperty, "Save To", "Empty = the folder named sprites in your Godot project. Or choose your own folder for finished sprites", subtype="DIR_PATH",
               options=set(style.PATH_OPTIONS), update=_stale)
-    res_folder: P(StringProperty, "Godot Folder", "Where you will put the files in your Godot project. Only needed when saving outside a Godot project",
-                  default="res://sprites", update=_stale)
+    res_folder: StringProperty(default="res://sprites")                    # only so version 3.3 can still read the style
 
     # about this model only
     source: PointerProperty(type=bpy.types.Collection, name="Collection", description="Capture only this collection. Empty = everything visible in the scene")
@@ -151,7 +163,8 @@ class ST_Sprite(bpy.types.PropertyGroup):
                        description="Never make frames smaller than the largest one so far, so later animations of this character match")
     locked: FloatVectorProperty(size=4)
     skipped: StringProperty()
-    view_dir: IntProperty(name="Direction", default=1, min=1, max=64, description="Which direction to preview. 1 is the first (S, or right in Side View)")
+    view_dir: IntProperty(name="Direction", default=1, min=0, max=65, update=_on_view,
+                          description="Which direction to preview. 1 is the first (S, or right in Side View). After the last one it starts over")
 
     show_mats: BoolProperty(name="Materials", default=True, description="Show the materials and how they are colored")
     info: StringProperty()
@@ -190,6 +203,11 @@ GROUPS = {"CHARACTER": lambda sc: sc.studio_sprite, "OBJECT": lambda sc: sc.stud
 def options(scene):
     """The settings of the kind of capture chosen now."""
     return GROUPS[scene.studio_sprite.kind](scene)
+
+
+def with_scene(o):
+    """Should this capture become a Godot scene?"""
+    return bool(getattr(o, "save_tres", False) or getattr(o, "save_scene", False))
 
 
 def default_name(context):
@@ -277,7 +295,7 @@ class Setup:
         self.scene, self.st, self.p, self.kind, self.o = sc, st, p, p.kind, options(sc)
         everything = refresh(context) if objs is None else objs
         self.objs = everything
-        self.team, self.border, self.step = 0, getattr(self.o, "border", 0), getattr(self.o, "step", 1)
+        self.border, self.step = getattr(self.o, "border", 0), getattr(self.o, "step", 1)
         self.back = p.background if p.kind in ("CHARACTER", "OBJECT", "MAP", "ICON") else "BRIGHTNESS" if p.kind == "EFFECT" and self.o.glow else "TRANSPARENT"
         if not any(o.type in capture.GEO or o.instance_type == "COLLECTION" for o in self.objs):
             raise Problem("Nothing to capture. Open or import a model, and check that it isn't hidden from renders")
@@ -324,9 +342,12 @@ class Setup:
         self.cfg = dict(look=self.look, renderer=st.renderer, samples=st.samples, sun=st.sun_strength, sun_color=tuple(st.sun_color),
                         softness=st.sun_softness, elevation=elev, direction=turn, ambient=st.ambient, ambient_color=tuple(st.ambient_color),
                         fill=st.fill, rim=st.rim, shadow=self.shadow, has_volume=self.volumes)
+        self.sky = None
+        if st.light_from == "HDRI":
+            self.use_hdri(style.full_path(st.hdri_file, st))
         if self.look["recolor"] == "ONE_RAMP":
             self.look["dark"] = min(self.look["one_ramp"], key=lambda c: pixels.oklab(c)[0])
-        self.sources = {}
+        self.sources, self.first = {}, team_ramps(st, st.teams[0])        # pictures are made for the first team, the others are recolored
         for item in p.materials:
             if item.kind == "OBJECT":
                 o = bpy.data.objects.get(item.name)
@@ -339,6 +360,19 @@ class Setup:
         self.has_team = any(m["team"] for k, m in self.mats.items() if k in mine)
         self.grow = self.look["thickness"] if self.look["outline"] != "NONE" and self.look["outer"] else 0
         self.notes = []
+
+    def use_hdri(self, file):
+        """The HDRI replaces every other light: its brightest spot becomes the sun, and the rest a soft sky."""
+        st, again = self.st, "Choose it again in the Style tab under Light, or switch to Sun"
+        if not os.path.isfile(file):
+            raise Problem(f"Can't find the HDRI {os.path.basename(file)}. {again}" if file else "No HDRI is chosen yet. " + again.replace("it again", "one"))
+        try:
+            q = self.sky = hdri.tuned(file, st.hdri_turn, st.hdri_bright, self.o.tilt if self.kind == "ICON" else style.tilt(st), self.smooth)
+            info = os.stat(file)
+        except (RuntimeError, ValueError, OSError) as e:
+            raise Problem(f"Blender can't read the HDRI {os.path.basename(file)}. {again}") from e
+        self.cfg.update(sun=q["sun"], sun_color=q["sun_color"], elevation=q["elevation"], direction=q["direction"], softness=0, ambient=0, fill=0, rim=0,
+                        hdri=dict(file=file, strength=q["strength"], turn=q["turn"], stamp=[info.st_mtime_ns, info.st_size]))
 
     def closest_section(self, base):
         """The section whose ramp passes closest to a color, and where on that ramp it is (0 dark, 1 light)."""
@@ -371,8 +405,7 @@ class Setup:
             team = 0
         ramp, shift = None, item.shift if item else 0.0
         if team:
-            pick = self.st.teams[min(self.team, len(self.st.teams) - 1)].picks[team - 1].ramp
-            ramp = self.sections.get(pick) or style.sections_dict(self.st).get(pick)
+            ramp = self.first.get(team)
         elif mode == "RAMP":
             ramp = self.sections.get(item.ramp) if item else None
             if ramp is None and textured:                             # one ramp would wipe out a painted texture
@@ -384,6 +417,8 @@ class Setup:
             ramp = self.sections[name]
             if not team:
                 shift += (where - .6) * .75                       # a dark material stays dark on its ramp
+            elif self.smooth:
+                self.first[team] = ramp                           # needed to take this color out again for the other teams
         if team and ramp is None:
             team = 0
         return dict(mode=mode, base=base, textured=textured, glow=glow, ramp=ramp, team=team, shift=shift)
@@ -556,6 +591,8 @@ class Setup:
                 raw["alpha"] = part.repeat(self.super, 0).repeat(self.super, 1).astype(np.float32)
         q = pixels.reduce({k: raw[k] for k in ("alpha", "mat", "obj", "light", "base", "normal", "depth", "combined")}, self.super, seen)
         q["n"] = capture.view_normals(q["n"], view)
+        if self.sky and not self.smooth:                                      # the soft light depends only on where a surface faces
+            q["light"] = q["light"] + hdri.shine(self.sky["sky"], q["n"] @ hdri.rig(view), self.cfg.get("sun_at", view.a) + self.sky["turn"])
         if soft is not None:
             thin = pixels._cells(soft, self.super).mean(-1)
             if self.volumes and not self.smooth:                              # smoke is grainy, so even it out a little
@@ -612,7 +649,7 @@ class Setup:
             q.update(soft)
         else:
             amb = np.array(self.cfg["ambient_color"]) * self.cfg["ambient"]
-            q["x"], q["tint"] = pixels.light_level(q, amb, self.look["balance"])
+            q["x"], q["tint"] = pixels.light_level(q, amb, self.look["balance"] + (self.sky["shift"] if self.sky else 0))
             for i, m in q["ids"].items():
                 if not (q["mat"] == i).any():
                     continue
@@ -633,9 +670,8 @@ class Setup:
         return (pixels.background(got[0], self.back),) + got[1:]
 
     def shadow_picture(self, q):
-        v = q["shadow"]
-        d = np.clip(1 - v / max(float(v.max()), 1e-6), 0, 1)
-        a = d if self.smooth or self.cfg["softness"] > 0 else (d > .5).astype(float)
+        d = q["shadow"]
+        a = np.where(d < .04, 0, d) if self.smooth or self.cfg["softness"] > 0 else (d > .5).astype(float)
         out = np.zeros(d.shape + (4,), np.uint8)
         out[..., 3] = np.rint(a * self.o.shadow_strength * 255)
         return out
@@ -652,29 +688,6 @@ class Setup:
     def crop(a, canvas, box):
         y, x = canvas[1] - box[1], box[0] - canvas[0]
         return a[y:y + box[3], x:x + box[2]]
-
-
-def recolor(img, tmap, ramps, smooth, old=None, blend=False):
-    """Swap in another team, using only the finished sheet and its team map. Godot's shader does the same.
-    Smooth pictures also need the ramps they were made with, to mix soft edges correctly."""
-    out = img.copy()
-    for slot, r in ramps.items():
-        m = tmap[..., 0] == slot
-        if not m.any() or not r:
-            continue
-        s = tmap[..., 1][m] / 255
-        if smooth:
-            if not old or not old.get(slot):
-                continue
-            step = pixels.to_linear(pixels.resample(r, 1)[0] / 255) - pixels.to_linear(pixels.resample(old[slot], 1)[0] / 255)
-            part = tmap[..., 2][m] / 255
-            c = pixels.to_linear(out[..., :3][m] / 255) + step * (pixels.to_linear(s) * 2 * part)[:, None]
-            c = np.clip(pixels.to_srgb(c), 0, 1) * 255
-        else:
-            r = np.asarray(r, float)
-            c = pixels.blended(r, s * (len(r) - 1)) if blend else r[np.rint(s * (len(r) - 1)).astype(int)]
-        out[..., :3][m] = np.rint(c)
-    return out
 
 
 # ---------------------------------------------------------------- jobs: generators that yield (part done, text)
@@ -698,12 +711,12 @@ def job_check(context):
     report(S)
 
 
-def report(S):
+def report(S, done=False):
     p, st = S.p, S.st
     w, h = S.box[2:]
     n = sum(len(j["frames"]) for j in S.jobs) * len(S.dirs)
-    out = [f"Frame: {w} x {h} pixels", f"Model: {S.tall * (p.height / S.tall if p.height else 1):.2f} m tall",
-           f"Pictures to render: {n}" + (f"  (about {clock(n * p.seconds)})" if p.seconds else "")]
+    out = [f"Pictures: {n}" + (f", about {clock(n * p.seconds)}" if p.seconds and not done else ""), f"Frame: {w} x {h} pixels",
+           f"Model: {S.tall * (p.height / S.tall if p.height else 1):.2f} m tall"]
     for j in S.jobs:
         pages = output.layout(len(S.dirs), len(j["frames"]), w, h, int(st.max_size))
         g = pages[0]
@@ -770,15 +783,22 @@ def shoot_preview(context, S):
     return shot
 
 
+def on_picture(points, box, k=1.0):
+    """Points in Godot, seen from the anchor -> pixels of a picture of this area. k: how much the picture is scaled."""
+    return [(x * k - box[0], y * k + box[1]) for x, y in points]
+
+
 def paint(S, shot):
-    """Color a capture with the settings chosen now. Returns one or more pictures."""
+    """Color a capture with the settings chosen now. Returns one or more pictures: [(RGBA, label, collision shapes)]"""
     out = []
-    S.team = 0 if S.kind in ("MAP", "BUILDING", "GROUND") else min(S.p.show_team, len(S.st.teams) - 1)
+    team = 0 if S.kind in ("MAP", "BUILDING", "GROUND") else min(S.p.show_team, len(S.st.teams) - 1)
     S.mats = {k: S.resolve(*S.sources[k]) for k in S.mats}
     for part in shot["parts"]:
         S.super, S.ppm = part["super"], part["ppm"]
-        img = S.color(S.shade(part["ready"], (-part["box"][1] % 4, part["box"][0] % 4) if S.kind in ("MAP", "GROUND") else None))[0]
-        out.append((part["after"](img) if part.get("after") else img, part["label"]))
+        img, _, tmap = S.color(S.shade(part["ready"], (-part["box"][1] % 4, part["box"][0] % 4) if S.kind in ("MAP", "GROUND") else None))
+        if team:                                                      # the same way finished sheets and Godot do it
+            img = in_team(S, img, tmap, team_ramps(S.st, S.st.teams[team]))
+        out.append((part["after"](img) if part.get("after") else img, part["label"], part.get("shapes", ())))
     return out
 
 
@@ -799,16 +819,9 @@ _last = {}          # the pictures shown now, exactly as they would be in a file
 
 
 def show(context, pictures, name=""):
-    """Puts pictures in the panel, and the last one in an image you can open in the Image Editor. pictures: [(RGBA, label)]"""
-    _last.update(img=pictures[-1][0], name=name, all=pictures)
-    p = context.scene.studio_sprite
-    for key in p.shown.split("|"):
-        ui.drop_icon(key)
-    now = time.time()
-    p.shown = "|".join(f"preview{now}_{i}" for i in range(len(pictures)))
-    if not bpy.app.background:
-        for key, (img, _) in zip(p.shown.split("|"), pictures):
-            ui.icon(key, lambda img=img: img, 384)
+    """Puts pictures in the panel, and the last one in an image you can open in the Image Editor. pictures: like paint()"""
+    _last.update(img=pictures[-1][0], name=name, all=[(*q, "", ())[:3] for q in pictures])
+    draw_icons(context)
     img = pictures[-1][0]
     h, w = img.shape[:2]
     old = bpy.data.images.get(PREVIEW)
@@ -820,31 +833,55 @@ def show(context, pictures, name=""):
     im.update()
 
 
+def draw_icons(context):
+    """The pictures in the panel. Collision shapes are only drawn here, so they never end up in a file."""
+    p, now, shapes = context.scene.studio_sprite, time.time(), getattr(context.window_manager, "studio_shapes", True)
+    for key in p.shown.split("|"):
+        ui.drop_icon(key)
+    p.shown = "|".join(f"preview{now}_{i}" for i in range(len(_last["all"])))
+    if not bpy.app.background:
+        for key, (img, _, s) in zip(p.shown.split("|"), _last["all"]):
+            ui.icon(key, lambda img=img: img, 384, s if shapes else ())
+
+
 def root_folder(context):
-    """The folder in Save To, as a full path."""
-    o, st = options(context.scene), context.scene.studio_style
-    if o.folder.startswith("//") and not bpy.data.filepath:
-        if not st.path:
-            raise Problem("Save your Blender file, or choose a full folder in Save To")
-        root = os.path.join(os.path.dirname(st.path), o.folder[2:])
-    else:
-        root = bpy.path.abspath(o.folder)
-    return os.path.normpath(root)
+    """Where this kind of capture is saved, as a full path."""
+    root = style.save_folder(options(context.scene), context.scene.studio_style)
+    if not root:
+        raise Problem("Save your Blender file or your style first, so the tool knows where to put things")
+    return root
 
 
 def base_folder(context):
     return os.path.join(root_folder(context), default_name(context))
 
 
-def godot_folder(S, base, name=""):
-    """Where this folder is inside the Godot project. Adds a note when it isn't in one."""
-    root = output.godot_root(base)
-    if root:
-        rel = os.path.relpath(base, root).replace("\\", "/")
-        return "res://" + ("" if rel == "." else rel)
-    res = S.o.res_folder.rstrip("/") + ("/" + name if name else "")
-    S.notes.append(f"! These files aren't inside a Godot project. Copy the finished folder into {S.o.res_folder} so Godot finds the pictures")
-    return res
+def where(context):
+    """The place for finished files, short enough to read."""
+    try:
+        full = root_folder(context) if context.scene.studio_sprite.kind in ("OBJECT", "ICON") else base_folder(context)
+    except Problem:
+        return ""
+    top = style.godot_root(full)
+    if top:
+        return "res://" + os.path.relpath(full, top).replace("\\", "/")
+    parts = full.replace("\\", "/").split("/")
+    return full if len(parts) < 5 else ".../" + "/".join(parts[-3:])
+
+
+def made_from(context):
+    """This Blender file, seen from the style file. Empty while it isn't saved."""
+    return style.store_path(bpy.data.filepath, context.scene.studio_style)
+
+
+def strangers(context):
+    """What the next render replaces although it came from another Blender file: [(name, that file)]"""
+    me, kind, out = made_from(context), context.scene.studio_sprite.kind, []
+    for base, file in JOBS[kind]["files"](context):
+        data = godot.Folder.load(base, with_scene(options(context.scene)), file)
+        some = [(n, data["icons"][n]) for n, _ in JOBS[kind]["items"](context) if n in data.get("icons", {})] if kind == "ICON" else [(data.get("name"), data)]
+        out += [(n, d["made_from"]) for n, d in some if d.get("made_from") and d["made_from"] != me]
+    return out
 
 
 def team_ramps(st, team):
@@ -860,7 +897,25 @@ def teams_to_save(S):
 
 
 def in_team(S, img, tmap, ramps):
-    return recolor(img, tmap, ramps, S.smooth, team_ramps(S.st, S.st.teams[0]), S.look["blend"])
+    return pixels.recolor(img, tmap, ramps, S.first)
+
+
+def team_choice(S):
+    """Can this scene change its team while the game runs? That takes the team map, and a small script."""
+    return S.has_team and S.st.scripts and with_scene(S.o) and getattr(S.o, "save_map", False)
+
+
+def team_data(S, data):
+    """What the data file says about teams. Returns (every team, the colors the main picture was made with)."""
+    st, saved = S.st, teams_to_save(S)
+    teams = [(t.name, team_ramps(st, t)) for t in st.teams]
+    first = {**S.first, **{k: r for k, r in saved[0][1].items() if r}} if saved else dict(S.first)
+    if S.has_team:
+        data["team_colors"] = {"per_character": st.team_slots, "map_format": 2,
+                               "map": "red = team color number (+16 blended, +32 smooth), green = shade from dark (0) to light (255), "
+                                      "blue = number of shades, or for smooth how much of the pixel is team color",
+                               "teams": godot.team_table(teams, st.team_slots), "made_with": godot.team_table([("", first)], st.team_slots)[""]}
+    return teams, first
 
 
 def job_render(context):
@@ -876,14 +931,9 @@ def render_sheets(context, S):
     def wants(k):
         return getattr(S.o, k, False)
     name, base = default_name(context), base_folder(context)
-    os.makedirs(base, exist_ok=True)
+    F = godot.Folder(base, with_scene(S.o), f"{name}_sprite_data.json")
     swap = capture.Actions(S.objs)
-    started, files, meta, godot, clipped = time.time(), [], {}, [], False
-    used = set()
-
-    def save(rel, a, about=None):
-        output.png(os.path.join(base, rel), a, about)
-        files.append(rel)
+    started, meta, made, clipped, used = time.time(), {}, [], False, set()
     try:
         with capture.Studio(S.scene, context.view_layer, S.objs, S.cfg) as studio:
             S.super = studio.super
@@ -942,10 +992,9 @@ def render_sheets(context, S):
                 def sheets(kind, data, pages, fw, fh):
                     names = []
                     for n, g in enumerate(pages):
-                        rel = f"{fname}{kind}_sheet{'_' + str(n + 1) if len(pages) > 1 else ''}.png"
                         first, last = g["first"], g["first"] + g["count"]
-                        save(rel, output.build(g, data, nf, fw, fh), output.about(nf, S.dirs[first:last], fw, fh, fps, a.loop, g["columns"]))
-                        names.append(rel)
+                        names.append(F.png(f"{fname}{kind}_sheet{'_' + str(n + 1) if len(pages) > 1 else ''}.png", output.build(g, data, nf, fw, fh),
+                                           output.about(nf, S.dirs[first:last], fw, fh, fps, a.loop, g["columns"])))
                     return names
                 pages = j["pages"]
                 teams, by_team = teams_to_save(S), {}
@@ -973,7 +1022,7 @@ def render_sheets(context, S):
                 if wants("save_frames"):
                     for k, d in enumerate(S.dirs):
                         for i in range(nf):
-                            output.png(os.path.join(base, "frames", fname, f"{fname}_{d[1]}_{i:03d}.png"), cells[k][i])
+                            output.png(F.extra(f"frames/{fname}/{fname}_{d[1]}_{i:03d}.png"), cells[k][i])
                 if wants("save_gif"):
                     show_dirs = range(0, len(S.dirs), max(1, len(S.dirs) // 8))
                     z = max(1, min(4, 200 // max(w, h)))
@@ -981,19 +1030,20 @@ def render_sheets(context, S):
                                                           * (len(show_dirs) > 4), 1) for r in range(0, len(show_dirs), 4)], 0).repeat(z, 0).repeat(z, 1) for i in range(nf)]
                     if a.loop == "PINGPONG":
                         big += big[-2:0:-1]
-                    output.gif(os.path.join(base, fname + "_preview.gif"), big, fps)
-                godot.append((a.name, nf, fps, a.loop, pages, names, by_team))
+                    output.gif(F.extra(fname + "_preview.gif"), big, fps)
+                made.append(dict(name=a.name, frames=nf, fps=fps, loop=a.loop, pages=pages, sheets=names, teams=by_team, normals=m.get("normal_sheets"),
+                                 maps=m.get("team_map_sheets"), shadow_pages=j.get("spages"), shadows=m.get("shadow_sheets")))
                 show(context, [(cells[0][0], "")], f"{a.name}_{S.dirs[0][0]}_{int(j['frames'][0]):03d}")
     finally:
         swap.restore()
     if p.lock and not effect:
         p.locked = S.keep
-    write_data(S, name, base, meta, godot, files)
+    write_data(S, name, F, meta, made)
     p.seconds = (time.time() - started) / max(done, 1)
     if clipped and not effect:
         S.notes.append("! Part of the model touched the edge of the frame. Raise Border if something looks cut off")
-    report(S)
-    p.info = f"Finished in {clock(time.time() - started)}\nSaved in {base}\n" + p.info
+    report(S, True)
+    p.info = f"Finished in {clock(time.time() - started)}\n{p.info}\nSaved in {base}"
 
 
 def trim(S, *grids):
@@ -1014,14 +1064,15 @@ def trim(S, *grids):
     S.box = int(l + x0), int(t - y0), int(x1 - x0), int(y1 - y0)
 
 
-def write_data(S, name, base, meta, godot, files):
+def write_data(S, name, F, meta, made):
     p, st = S.p, S.st
     l, t, w, h = S.box
     tilt = style.tilt(st)
     ground = 1.0 if style.square(st) else math.sin(math.radians(tilt))
     data = {"format": "studio_sprite", "version": 1, "tool": output.TOOL, "name": name, "view": st.view.lower(),
             "pixels_per_meter": round(S.ppm if p.height == 0 else style.ppm(st), 4), "camera_tilt_degrees": round(tilt, 3), "floor_shape": st.floor_shape,
-            "look": S.o.look or st.look_name, "blended_shades": bool(S.look["blend"] and not S.smooth), "directions": len(S.dirs), "directions_row_order": [d[1] for d in S.dirs], "direction_names": [d[0] for d in S.dirs],
+            "look": S.o.look or st.look_name, "blended_shades": bool(S.look["blend"] and not S.smooth),
+            "directions": len(S.dirs), "directions_row_order": [d[1] for d in S.dirs], "direction_names": [d[0] for d in S.dirs],
             "direction_angles_degrees": [d[2] for d in S.dirs], "ground_scale_y": round(ground, 6), "frame_width": w, "frame_height": h,
             "offset": [l + w / 2, -(t - h / 2)], "anchor_pixel": [-l, t], "pin_pixel_is_frame_center": [l + w / 2, t - h / 2] == [0, 0],
             "foot_collider": {"radius_x": round(max(float(S.foot[0]), float(S.foot[1])) * S.ppm, 2),
@@ -1030,28 +1081,54 @@ def write_data(S, name, base, meta, godot, files):
     if S.shadow:
         sl, stp, sw, sh = S.shadow_box
         data["shadow"] = {"frame_width": sw, "frame_height": sh, "offset": [sl + sw / 2, -(stp - sh / 2)]}
-    if S.has_team:
-        secs = style.sections_dict(st)
-        data["team_colors"] = {"per_character": st.team_slots, "map": "red = team color number, green = shade from dark (0) to light (255), blue = how much of the pixel is team color",
-                               "teams": {q.name: [[palette_io.to_hex(c) for c in secs.get(x.ramp, [])] for x in q.picks[:st.team_slots]] for q in st.teams}}
-    if getattr(S.o, "save_tres", False) or getattr(S.o, "save_scene", False):
-        res = godot_folder(S, base, name)
-        teams = list(godot[0][6])
-        for t in teams or [None]:
-            file = f"{name}_{style.safe(t).replace(' ', '_')}_frames.tres" if t else f"{name}_frames.tres"
-            anims = [(n, nf, fps, loop, list(zip(by[t] if t else names, pages))) for n, nf, fps, loop, pages, names, by in godot]
-            output.tres(os.path.join(base, file), res, anims, [d[0] for d in S.dirs], w, h, len(S.dirs) == 1 and not S.side)
-            if t:
-                data.setdefault("team_spriteframes", {})[t] = file
-            data.setdefault("spriteframes", file)
-        if S.kind == "EFFECT":
-            data["scene"] = f"{name}.tscn"
-            output.effect_scene(os.path.join(base, data["scene"]), res, name, data["spriteframes"], data["offset"], S.glow, not S.smooth)
-    if S.box and any(data["offset"]):
+    teams, first = team_data(S, data)
+    if F.scene:
+        write_scene(S, name.replace(" ", "_"), F, data, made, teams, first)
+        gone = [] if S.kind == "EFFECT" else [n for n in F.old.get("animations", {}) if n not in meta]
+        if gone:
+            S.notes.append(f"! {', '.join(gone)} {'was' if len(gone) == 1 else 'were'} left out this time, so the scene doesn't have {'it' if len(gone) == 1 else 'them'} any more. "
+                           "Tick everything your game needs before you render")
+    elif any(data["offset"]):
         S.notes.append(f"In Godot, set the sprite's Offset to x {data['offset'][0]:g}, y {data['offset'][1]:g}")
-    data["files"] = {f: output.digest(os.path.join(base, f)) for f in files}
-    with open(os.path.join(base, f"{name}_sprite_data.json"), "w", encoding="utf-8") as fh:
-        json.dump(data, fh, indent=2)
+    data["made_from"] = made_from(S.context)
+    F.finish(data, godot.is_text_file)
+    S.notes += F.notes()
+
+
+BELOW = "Shadows lie on Z Index -1. Set your ground's Z Index to -10 so it doesn't cover them. Maps and tiles made here already have that"
+
+
+def write_scene(S, title, F, data, made, teams, first):
+    """The scene of a character or effect, and what it needs. The pictures are already there."""
+    w, h = S.box[2:]
+    ends = [""] if len(S.dirs) == 1 and not S.side else ["_" + d[0] for d in S.dirs]
+    choice, crisp = team_choice(S), not S.smooth
+    calm = [m["name"] for k in ("idle", "stand", "static", "walk", "run") for m in made if k in m["name"].lower()]
+    start = (calm + [m["name"] for m in made if m["loop"] != "ONCE"] + [made[0]["name"]])[0] + ends[0]
+
+    def frames(end, fw, fh, pages, pictures, *more):
+        """One SpriteFrames file. pictures: finds the sheets of an animation. more: the names of its extra maps."""
+        anims = []
+        for m in made:
+            pics = pictures(m)
+            extra = [m[k] or [None] * len(pics) for k in more]
+            anims.append(([m["name"] + e for e in ends], m["frames"], m["fps"], m["loop"], list(zip(m[pages], pics, *extra))))
+        F.text(f"{godot.RES}{title}{end}_frames.tres", godot.sprite_frames(anims, fw, fh))
+        return f"{title}{end}_frames.tres"
+    data["godot"] = about = {"scenes": [], "team_choice": choice}
+    if S.kind == "EFFECT":
+        about["scenes"].append(title + ".tscn")
+        F.text(title + ".tscn", godot.effect_scene(title, frames("", w, h, "pages", lambda m: m["sheets"]), data["offset"], S.glow, crisp))
+        return
+    script = godot.helper(F, data, teams if choice else [], first) if S.st.scripts else None
+    shadow = frames("_shadow", *S.shadow_box[2:], "shadow_pages", lambda m: m["shadows"]) if S.shadow else None
+    for t in [""] if choice or not made[0]["teams"] else made[0]["teams"]:
+        end = "_" + style.safe(t).replace(" ", "_") if t else ""
+        sheets = frames(end, w, h, "pages", lambda m: m["teams"][t] if t else m["sheets"], "normals", *(["maps"] if choice else []))
+        about["scenes"].append(title + end + ".tscn")
+        F.text(title + end + ".tscn", godot.character_scene(title + end, sheets, shadow, start, data["offset"], data.get("shadow", {}).get("offset"), crisp, script))
+    if shadow:
+        S.notes.append(BELOW + ("" if script else ". Without the helper script, play every animation on Shadow too"))
 
 
 # ---------------------------------------------------------------- operators
@@ -1262,18 +1339,30 @@ class ST_OT_sprite_render(Job, bpy.types.Operator):
     def edited(self, context):
         """[(folder, file)] of finished files that were changed by hand."""
         try:
-            return [(os.path.dirname(f), n) for f in JOBS[context.scene.studio_sprite.kind]["files"](context) for n in output.old_files(f)]
+            scene = with_scene(options(context.scene))
+            return [(base, n) for base, data in JOBS[context.scene.studio_sprite.kind]["files"](context) for n in godot.edited(base, data, scene)]
         except (Problem, OSError):
             return []
 
     def invoke(self, context, event):
-        self.names = [n for _, n in self.edited(context)]
-        if self.names:
-            return context.window_manager.invoke_props_dialog(self, width=420, title="You edited some of these files", confirm_text="Back Up and Render")
+        self.names, self.others = [n for _, n in self.edited(context)], []
+        try:
+            self.others = strangers(context)
+        except (Problem, OSError):
+            pass                                                      # the render itself explains it better
+        if self.names or self.others:
+            title = "You edited some of these files" if self.names else "Made from another Blender file"
+            return context.window_manager.invoke_props_dialog(self, width=420, title=title, confirm_text="Back Up and Render" if self.names else "Replace")
         return self.execute(context)
 
     def draw(self, context):
         L = self.layout
+        for n, f in self.others[:6]:
+            L.label(text=f"{n} was made from {os.path.basename(f)}. Replace it?", icon="ERROR")
+        if self.others:
+            L.label(text="To keep both, cancel and type another Name under Files.")
+        if not self.names:
+            return
         L.label(text="These files changed since the last render:", icon="ERROR")
         for n in self.names[:8]:
             L.label(text="    " + n)
@@ -1283,12 +1372,8 @@ class ST_OT_sprite_render(Job, bpy.types.Operator):
         L.label(text="to a folder named 'my_edits' first.")
 
     def begin(self, context):
-        now = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
         for base, n in self.edited(context):
-            keep = os.path.join(base, "my_edits", now)
-            os.makedirs(keep, exist_ok=True)
-            open(os.path.join(base, "my_edits", ".gdignore"), "a").close()   # Godot should not import the backups
-            shutil.copy2(os.path.join(base, n), os.path.join(keep, n))
+            godot.back_up(base, [n])
         return JOBS[context.scene.studio_sprite.kind]["render"](context)
 
 
@@ -1363,10 +1448,10 @@ class ST_OT_sprite_look(bpy.types.Operator):
 
 class ST_MT_sprite_looks(bpy.types.Menu):
     bl_label = "Look"
-    bl_description = "Use the game's look, or pick a different one for this kind of capture only"
+    bl_description = "Game Look = the one from the Style tab. Or pick another one for this kind of capture only"
 
     def draw(self, context):
-        self.layout.operator("studio.sprite_look", text="Same as the Game").look = ""
+        self.layout.operator("studio.sprite_look", text="Game Look").look = ""
         self.layout.separator()
         for n in list(style.LOOKS) + [l.name for l in context.scene.studio_style.custom_looks]:
             self.layout.operator("studio.sprite_look", text=n).look = n
@@ -1405,7 +1490,8 @@ class ST_MT_show_team(bpy.types.Menu):
 
 
 def data_files(context):
-    return [os.path.join(base_folder(context), f"{default_name(context)}_sprite_data.json")]
+    """[(main folder, name of the data file)]"""
+    return [(base_folder(context), f"{default_name(context)}_sprite_data.json")]
 
 
 JOBS["CHARACTER"] = dict(check=job_check, render=job_render, take=take, files=data_files, label="Render Sprite Sheets")

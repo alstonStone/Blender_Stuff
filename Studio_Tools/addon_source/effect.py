@@ -9,17 +9,19 @@ from .style import P
 
 
 class ST_Effect(bpy.types.PropertyGroup):
+    home = "effects"                                              # the folder inside the Godot project
     glow: P(BoolProperty, "Glow", "For fire, magic and light: dark parts become see-through, and the effect brightens what is behind it in Godot. Turn off for smoke, dust and debris", default=True)
     loop: P(EnumProperty, "Playback", "How Godot plays the effect", items=sprite.LOOPS, default="LOOP")
     step: P(IntProperty, "Frame Step", "1 = every frame. 2 = every second frame, for smaller sheets. The playing time stays the same", default=2, min=1, max=60)
     border: P(IntProperty, "Border", "Empty pixels kept around the effect on every side", default=0, min=0, max=64)
     anchor: P(EnumProperty, "Anchor", "The point you place in Godot", items=sprite.ANCHORS, default="FLOOR")
-    save_scene: P(BoolProperty, "Godot Scene (.tscn)", "A scene that plays the effect by itself, with the glow already set up", default=True)
+    save_scene: P(BoolProperty, "Godot Scene", "A folder with a scene that plays the effect by itself, with the glow already set up. Drag the scene into your level. "
+                  "Off = only the pictures", default=True)
     save_gif: P(BoolProperty, "Preview GIF", "Also save a small moving preview", default=True)
     save_frames: P(BoolProperty, "Single Frames", "Also save every frame as its own picture", default=False)
     look: P(StringProperty, "Look", "Empty = the game's look. Pick another look for effects only")
-    folder: P(StringProperty, "Save To", "Folder for finished effects. Each effect gets its own folder inside it", subtype="DIR_PATH", default="//effects/", options=set(style.PATH_OPTIONS))
-    res_folder: P(StringProperty, "Godot Folder", "Where you will put the files in your Godot project. Only needed when saving outside a Godot project", default="res://effects")
+    folder: P(StringProperty, "Save To", "Empty = the folder named effects in your Godot project. Or choose your own folder for finished effects", subtype="DIR_PATH", options=set(style.PATH_OPTIONS))
+    res_folder: StringProperty(default="res://effects")                    # only so version 3.3 can still read the style
     # about this file only
     own_range: BoolProperty(name="Choose Frames", default=False, description="Off = the whole timeline of the scene, from Start to End")
     start: IntProperty(name="First Frame", default=1, description="First frame of the effect to capture")

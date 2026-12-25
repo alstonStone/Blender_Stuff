@@ -30,7 +30,11 @@
       1.0
     ],
     "fill_strength": 0.0,
-    "rim_strength": 0.0
+    "rim_strength": 0.0,
+    "source": "SUN",
+    "hdri_turn_degrees": 0.0,
+    "hdri_brightness": 1.0,
+    "hdri_file": ""
   },
   "color_limit": 32,
   "team_colors": {
@@ -41,14 +45,16 @@
         "sections": [
           "Reds",
           ""
-        ]
+        ],
+        "save": true
       },
       {
         "name": "Blue",
         "sections": [
           "Blues",
           ""
-        ]
+        ],
+        "save": true
       }
     ]
   },
@@ -73,7 +79,8 @@
     ],
     "cleanup": true,
     "dither": false,
-    "balance": 0.0
+    "balance": 0.0,
+    "dither_amount": 1.0
   },
   "camera_tilt_degrees": 60.0,
   "floor_shape": "TRUE",
@@ -218,7 +225,107 @@
       "save_frames": false,
       "save_gif": true,
       "folder": "sprites",
-      "res_folder": "res://sprites"
+      "res_folder": "res://sprites",
+      "folder_automatic": true
+    },
+    "object_studio": {
+      "split": "COLLECTION",
+      "count": "1",
+      "anchor": "FLOOR",
+      "border": 0,
+      "collision": "BASE",
+      "base_height": 0.5,
+      "save_scene": true,
+      "save_normal": true,
+      "save_map": true,
+      "save_teams": false,
+      "save_shadow": false,
+      "shadow_strength": 0.4,
+      "look": "",
+      "folder_automatic": true,
+      "folder": "objects",
+      "res_folder": "res://objects"
+    },
+    "icon_studio": {
+      "split": "COLLECTION",
+      "size_choice": "64",
+      "size_custom": 80,
+      "fit": "FIT",
+      "turn": 30.0,
+      "tilt": 25.0,
+      "border": 2,
+      "save_normal": false,
+      "save_teams": false,
+      "look": "",
+      "folder_automatic": true,
+      "folder": "icons"
+    },
+    "map_studio": {
+      "turn": 0.0,
+      "chunk": "2048",
+      "save_scene": true,
+      "save_normal": true,
+      "collision": false,
+      "speed_far": 0.25,
+      "speed_middle": 0.6,
+      "speed_near": 1.3,
+      "spin_width": "540",
+      "spin_seconds": 6.0,
+      "spin_fps": 15,
+      "spin_color": [
+        0.13,
+        0.14,
+        0.18
+      ],
+      "spin_frames": false,
+      "look": "",
+      "folder_automatic": true,
+      "folder": "maps",
+      "res_folder": "res://maps"
+    },
+    "building_studio": {
+      "make": "BUILDING",
+      "turn": 0.0,
+      "front_depth": 0.6,
+      "front_height": 0.3,
+      "collision": true,
+      "save_scene": true,
+      "save_normal": true,
+      "look": "",
+      "folder_automatic": true,
+      "folder": "buildings",
+      "res_folder": "res://buildings"
+    },
+    "effect_studio": {
+      "glow": true,
+      "loop": "LOOP",
+      "step": 2,
+      "border": 0,
+      "anchor": "FLOOR",
+      "save_scene": true,
+      "save_gif": true,
+      "save_frames": false,
+      "look": "",
+      "folder_automatic": true,
+      "folder": "effects",
+      "res_folder": "res://effects"
+    },
+    "ground_studio": {
+      "make": "TEXTURE",
+      "split": "COLLECTION",
+      "edges": "STITCH",
+      "tile": 1.0,
+      "blend": false,
+      "wobble": 0.4,
+      "solid": true,
+      "save_scene": true,
+      "save_normal": true,
+      "look": "",
+      "folder_automatic": true,
+      "folder": "ground",
+      "res_folder": "res://ground"
     }
-  }
+  },
+  "godot_helper_scripts": true,
+  "godot_project": ""
 }

@@ -1,10 +1,9 @@
 """Buildings and rooms: one picture of the inside, and one of the outside that fades away when a player walks in."""
-import os
 import time
 import bpy
 import numpy as np
 from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatProperty, StringProperty
-from . import capture, kinds, output, sprite, style
+from . import capture, godot, kinds, output, sprite, style
 from .sprite import JOBS, Problem, Setup, clock
 from .style import P
 
@@ -22,18 +21,20 @@ class ST_Part(bpy.types.PropertyGroup):
 
 
 class ST_Building(bpy.types.PropertyGroup):
+    home = "buildings"                                              # the folder inside the Godot project
     make: P(EnumProperty, "Make", "What to render", items=MAKE, default="BUILDING")
     turn: P(FloatProperty, "View From", "Turns the view around the building. 0 = from the front (numpad 1), 90 = from its right side", default=0, min=-360, max=360, precision=0, step=9000)
     front_depth: P(FloatProperty, "Cut Front", "How much of the front is cut away in the inside picture, in meters. Set it a little larger than the thickness of the front wall. 0 = nothing",
                    default=.6, min=0, max=50, precision=2)
     front_height: P(FloatProperty, "Keep Below", "How much of the cut walls stays, in meters above the floor, so players still see where the wall is", default=.3, min=0, max=10, precision=2)
     collision: P(BoolProperty, "Wall Collision", "Adds simple collision shapes to the Godot scene, made from the bottom of the walls. Doorways stay open", default=True)
-    save_scene: P(BoolProperty, "Godot Scene (.tscn)", "A scene with the pictures, collision and the fading roof already set up. Drag it into your level", default=True)
+    save_scene: P(BoolProperty, "Godot Scene", "A folder with a scene that has the pictures, collision and the fading roof already set up. Drag the scene into your level. "
+                  "Off = only the pictures", default=True)
     save_normal: P(BoolProperty, "Normal Maps", "Extra pictures that let torches and spells in Godot light the correct side of walls", default=True)
     look: P(StringProperty, "Look", "Empty = the game's look. Pick another look for buildings only")
-    folder: P(StringProperty, "Save To", "Folder for finished buildings. Each building gets its own folder inside it", subtype="DIR_PATH", default="//buildings/",
+    folder: P(StringProperty, "Save To", "Empty = the folder named buildings in your Godot project. Or choose your own folder for finished buildings", subtype="DIR_PATH",
               options=set(style.PATH_OPTIONS))
-    res_folder: P(StringProperty, "Godot Folder", "Where you will put the files in your Godot project. Only needed when saving outside a Godot project", default="res://buildings")
+    res_folder: StringProperty(default="res://buildings")                    # only so version 3.3 can still read the style
     # about this model only
     list_by: EnumProperty(name="List By", items=kinds.LIST_BY, default="COLLECTION", description="What the list below shows", update=sprite._relist)
     places: CollectionProperty(type=ST_Part)
@@ -112,10 +113,18 @@ class Plan:
             box = S.fit(np.array([x.min(), x.max(), y.min(), y.max()]), S.grow, False)
             return use(studio, v, box)
 
-    def blocks(self):
-        S = self.inside
-        side = S.st.view == "SIDE"
-        return kinds.Blocks(self.scene, S.view(S.dirs[0][2]), self.anchor, self.has["WALLS"], self.has["COLLISION"], (), self.floor, side)
+    def shapes(self):
+        """What blocks characters [(points, kind)], and where the roof opens [points]."""
+        S, b = self.inside, self.b
+        k = kinds.Blocks(self.scene, S.view(S.dirs[0][2]), self.anchor, self.has["WALLS"], self.has["COLLISION"], (), self.floor, S.st.view == "SIDE")
+        rooms = k.rooms() if self.outside else []
+        if self.outside and not rooms:                                    # no closed room: use the middle of the building
+            pts = capture.world_points(self.scene, self.has["WALLS"] or S.objs)
+            pts[:, 2] = self.floor
+            x, y = k.view.project((pts - pts.mean(0)) * .8 + pts.mean(0) - self.anchor)
+            rooms = [r for r in [[list(q) for q in kinds.hull(np.column_stack([x, -y]))]] if r]
+            self.notes.append("! No closed room was found, so the roof opens near the middle of the building. Walls with gaps wider than 1.6 m count as open")
+        return k.walls() if b.collision or self.has["COLLISION"] else [], rooms
 
 
 def check(context):
@@ -125,18 +134,18 @@ def check(context):
         w, h = plan.shoot(S, lambda studio, v, box: box[2:])
         out.append(f"{n}: {w} x {h} pixels")
         S.check_size(w, h, 1, n, 16384 ** 2)
+    walls, rooms = plan.shapes()
     if plan.b.collision or plan.has["COLLISION"]:
-        k = plan.blocks()
-        out.append(f"Collision shapes: {len(k.walls())}")
-        if plan.outside:
-            out.append(f"Rooms found: {len(k.rooms())}")
+        out.append(f"Collision shapes: {len(walls)}")
+    if plan.outside:
+        out.append(f"Rooms where the roof opens: {len(rooms)}")
     context.scene.studio_sprite.info = "\n".join(out + plan.notes)
 
 
 def render(context):
     plan, b, started = Plan(context), context.scene.studio_building, time.time()
-    name, base, files, got = sprite.default_name(context), sprite.base_folder(context), [], {}
-    os.makedirs(base, exist_ok=True)
+    name, got = sprite.default_name(context), {}
+    F = godot.Folder(sprite.base_folder(context), b.save_scene, f"{name}_building_data.json")
     limit = int(plan.inside.st.max_size)
     for i, (n, S) in enumerate(plan.pictures()):
         yield i / 2, f"Rendering the {n.lower()}"
@@ -149,36 +158,29 @@ def render(context):
             return S.color(S.shade(S.grab(studio, v, self_anchor, box))), box
         self_anchor = plan.anchor
         (img, normal, _), box = plan.shoot(S, use)
-        q = {"picture": kinds.file_name(name, n.lower()) + ".png", "x": int(box[0]), "y": int(-box[1]), "width": box[2], "height": box[3]}
-        output.png(os.path.join(base, q["picture"]), img)
-        files.append(q["picture"])
+        q = {"picture": F.png(kinds.file_name(name, n.lower()) + ".png", img), "x": int(box[0]), "y": int(-box[1]), "width": box[2], "height": box[3]}
         if b.save_normal:
-            q["normal"] = q["picture"][:-4] + "_normal.png"
-            output.png(os.path.join(base, q["normal"]), normal)
-            files.append(q["normal"])
+            q["normal"] = F.png(q["picture"][:-4] + "_normal.png", normal)
         got[n] = q
         sprite.show(context, [(img, n)], f"{name}_{n}")
     yield .95, "Making the collision shapes"
     S = plan.inside
-    k = plan.blocks()
-    walls = k.walls() if b.collision or plan.has["COLLISION"] else []
-    rooms = k.rooms() if plan.outside else []
-    if plan.outside and not rooms:                                      # no closed room: use the middle of the building
-        pts = capture.world_points(plan.scene, plan.has["WALLS"] or plan.inside.objs)
-        pts[:, 2] = plan.floor
-        x, y = k.view.project((pts - pts.mean(0)) * .8 + pts.mean(0) - plan.anchor)
-        rooms = [r for r in [[list(q) for q in kinds.hull(np.column_stack([x, -y]))]] if r]
-        plan.notes.append("! No closed room was found, so the roof opens near the middle of the building. Walls with gaps wider than 1.6 m count as open")
+    walls, rooms = plan.shapes()
     data = {"format": "studio_building", "version": 1, "tool": output.TOOL, "name": name, "pixels_per_meter": round(S.ppm, 4), "view_angle": b.turn,
             "anchor": "The middle of the building's front, on the floor", "inside": got["Inside"], "outside": got.get("Outside"),
             "collision": [{"points": p, "kind": t} for p, t in walls], "rooms": rooms}
-    if b.save_scene:
-        res, scene = sprite.godot_folder(S, base, name), kinds.file_name(name) + ".tscn"
-        output.building_scene(os.path.join(base, scene), res, kinds.file_name(name), got["Inside"], got.get("Outside"), walls, rooms, not S.smooth)
-        files.append(scene)
-    data["files"] = {f: output.digest(os.path.join(base, f)) for f in files}
-    kinds.write(os.path.join(base, f"{name}_building_data.json"), data)
-    context.scene.studio_sprite.info = "\n".join([f"Finished in {clock(time.time() - started)}", f"Saved in {base}", f"Collision shapes: {len(walls)}"] + plan.notes)
+    if F.scene:
+        title, script = kinds.file_name(name), None
+        if S.st.scripts and plan.outside and rooms:
+            script = title + ".gd"
+            F.text(godot.RES + script, godot.ROOF)
+        F.text(title + ".tscn", godot.building_scene(title, got["Inside"], got.get("Outside"), walls, rooms, not S.smooth, script))
+        data["godot"] = {"scenes": [title + ".tscn"]}
+        if plan.outside and not script:
+            plan.notes.append("Without the helper script the roof doesn't open by itself. The area named Indoors tells your own script when a player is inside")
+    data["made_from"] = sprite.made_from(context)
+    F.finish(data, godot.is_text_file)
+    context.scene.studio_sprite.info = "\n".join([f"Finished in {clock(time.time() - started)}", f"Collision shapes: {len(walls)}"] + plan.notes + F.notes() + [f"Saved in {F.base}"])
 
 
 def take(context, S):
@@ -186,12 +188,17 @@ def take(context, S):
     for n, T in plan.pictures():
         parts.append(plan.shoot(T, lambda studio, v, box: sprite.one_shot(T, studio, v, plan.anchor, box, n)))
         S.super = T.super
+    if kinds.blocks(context.scene) or plan.outside and plan.b.save_scene:
+        walls, rooms = plan.shapes()
+        for part in parts:                                                # the area that opens the roof belongs to the outside
+            both = walls + [(q, "room") for q in rooms] if part["label"] == "Outside" else walls
+            part["shapes"] = [(sprite.on_picture(q, part["box"]), kind) for q, kind in both]
     w, h = parts[0]["box"][2:]
     return dict(parts=parts, notes=plan.notes, name="building", pictures=len(parts), label=f"{w} x {h} pixels")
 
 
 def data_files(context):
-    return [os.path.join(sprite.base_folder(context), f"{sprite.default_name(context)}_building_data.json")]
+    return [(sprite.base_folder(context), f"{sprite.default_name(context)}_building_data.json")]
 
 
 JOBS["BUILDING"] = dict(check=check, render=render, take=take, files=data_files, label="Render Building")

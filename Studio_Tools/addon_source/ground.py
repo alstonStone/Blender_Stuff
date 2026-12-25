@@ -1,12 +1,11 @@
 """Ground and tiles: repeating textures, flat details, floor tiles and platform tiles.
 Everything that rearranges a picture works on positions instead of colors, so previews can be recolored without rendering again."""
 import math
-import os
 import time
 import bpy
 import numpy as np
 from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
-from . import capture, kinds, output, pixels, sprite, style
+from . import capture, godot, kinds, output, pixels, sprite, style
 from .sprite import JOBS, Problem, Setup, clock
 from .style import P
 
@@ -20,6 +19,7 @@ MARGIN = 8                                                      # pixels around 
 
 
 class ST_Ground(bpy.types.PropertyGroup):
+    home = "ground"                                              # the folder inside the Godot project
     make: P(EnumProperty, "Make", "What to render", items=MAKE, default="TEXTURE")
     split: P(EnumProperty, "List", "How the scene is divided", items=kinds.SPLIT, default="COLLECTION", update=sprite._relist)
     edges: P(EnumProperty, "Edges", "How the picture is made to repeat", items=EDGES, default="STITCH")
@@ -27,11 +27,12 @@ class ST_Ground(bpy.types.PropertyGroup):
     blend: P(BoolProperty, "Blend Two Grounds", "Makes the 16 tiles for painting one ground next to another in Godot, such as grass that runs into dirt", default=False)
     wobble: P(FloatProperty, "Edge Wobble", "0 = straight edges between the two grounds. Higher = more uneven", default=.4, min=0, max=1, subtype="FACTOR")
     solid: P(BoolProperty, "Solid Platforms", "Adds a collision shape to every platform tile, so characters can stand on it", default=True)
-    save_scene: P(BoolProperty, "Godot Files", "A ready-made scene for textures and decals, and a TileSet for tiles", default=True)
+    save_scene: P(BoolProperty, "Godot Scene", "A folder with a scene to drag into your level: a patch of ground you can stretch, a decal, or a tile layer you can paint on right away. "
+                  "Off = only the pictures", default=True)
     save_normal: P(BoolProperty, "Normal Maps", "Extra pictures that let torches and spells in Godot light the bumps", default=True)
     look: P(StringProperty, "Look", "Empty = the game's look. Pick another look for ground only")
-    folder: P(StringProperty, "Save To", "Folder for finished ground. Each set gets its own folder inside it", subtype="DIR_PATH", default="//ground/", options=set(style.PATH_OPTIONS))
-    res_folder: P(StringProperty, "Godot Folder", "Where you will put the files in your Godot project. Only needed when saving outside a Godot project", default="res://ground")
+    folder: P(StringProperty, "Save To", "Empty = the folder named ground in your Godot project. Or choose your own folder for finished ground", subtype="DIR_PATH", options=set(style.PATH_OPTIONS))
+    res_folder: StringProperty(default="res://ground")                    # only so version 3.3 can still read the style
     # about this model only
     ground_a: StringProperty(name="First Ground", description="The ground that fills most of the level, such as grass")
     ground_b: StringProperty(name="Second Ground", description="The ground you paint on top of it, such as dirt")
@@ -421,21 +422,18 @@ def average(img):
 
 def render(context):
     g, started = context.scene.studio_ground, time.time()
-    name, base = sprite.default_name(context), sprite.base_folder(context)
-    os.makedirs(base, exist_ok=True)
-    files, notes, data = [], [], {"format": "studio_ground", "version": 1, "tool": output.TOOL, "name": name, "make": g.make.lower(), "items": {}}
+    name = sprite.default_name(context)
+    F = godot.Folder(sprite.base_folder(context), g.save_scene, f"{name}_ground_data.json")
+    notes, data = [], {"format": "studio_ground", "version": 1, "tool": output.TOOL, "name": name, "make": g.make.lower(), "items": {}}
 
     def save(rel, img, normal):
-        output.png(os.path.join(base, rel + ".png"), img)
-        files.append(rel + ".png")
-        if not g.save_normal:
-            return rel + ".png", None
-        output.png(os.path.join(base, rel + "_normal.png"), normal)
-        files.append(rel + "_normal.png")
-        return rel + ".png", rel + "_normal.png"
+        return F.png(rel + ".png", img), F.png(rel + "_normal.png", normal) if g.save_normal else None
 
-    def godot(S):
-        return sprite.godot_folder(S, base, name)
+    def layer(rel, S, *tiles):
+        """A TileSet, and the layer to paint it on."""
+        if F.scene:
+            F.text(f"{godot.RES}{rel}.tres", godot.tileset(*tiles))
+            F.text(rel + ".tscn", godot.tile_scene(rel, rel + ".tres", not S.smooth))
 
     def extra(S):
         notes.extend(n for n in S.notes if n not in notes)
@@ -446,11 +444,9 @@ def render(context):
         img, normal = paint(A.S, part)
         rel = kinds.file_name(f"{A.name}_{B.name}_tiles")
         pic, nor = save(rel, img, normal)
-        tiles = [(i % 4, i // 4, int(sum(b) >= 2), {c: v for c, v in zip(output.CORNERS, b)}) for i, b in enumerate(bits)]
-        if g.save_scene:
-            tones = [average(img[:A.th, :A.tw]), average(img[3 * A.th:, 3 * A.tw:])]
-            output.tileset(os.path.join(base, rel + ".tres"), godot(A.S), pic, nor, A.tw, A.th, tiles, list(zip((A.name, B.name), tones)), True, False)
-            files.append(rel + ".tres")
+        tiles = [(i % 4, i // 4, int(sum(b) >= 2), {c: v for c, v in zip(godot.CORNERS, b)}) for i, b in enumerate(bits)]
+        tones = [average(img[:A.th, :A.tw]), average(img[3 * A.th:, 3 * A.tw:])]
+        layer(rel, A.S, pic, nor, A.tw, A.th, tiles, list(zip((A.name, B.name), tones)), True, False)
         data["items"][rel] = {"picture": pic, "normal": nor, "tile_width": A.tw, "tile_height": A.th, "columns": 4, "rows": 4,
                               "tiles": [{"column": c, "row": r, "corners": n} for c, r, _, n in tiles]}
         extra(A.S)
@@ -488,9 +484,7 @@ def render(context):
             raise Problem(f"The tiles fill a picture of {sheet.shape[1]} x {sheet.shape[0]} pixels, larger than the largest picture ({S.st.max_size}). Untick some, or make the grounds smaller")
         rel = kinds.file_name(name, "tiles")
         pic, nor = save(rel, sheet, nsheet)
-        if g.save_scene:
-            output.tileset(os.path.join(base, rel + ".tres"), godot(S), pic, nor, tw, th, [(c, r, None, {}) for c, r, _ in at], [], False, False)
-            files.append(rel + ".tres")
+        layer(rel, S, pic, nor, tw, th, [(c, r, None, {}) for c, r, _ in at], [], False, False)
         data["items"][rel] = {"picture": pic, "normal": nor, "tile_width": tw, "tile_height": th, "columns": cols, "rows": rows,
                               "tiles": [{"name": c[0], "column": x, "row": y} for x, y, c in at]}
         extra(S)
@@ -507,32 +501,29 @@ def render(context):
                 img, normal = paint(S, part)
                 pic, nor = save(title, img, normal)
                 one = {"repeats_every_meters": [round(w / S.ppm, 4), round(h / S.ppm / G.squash, 4)], "width": w, "height": h}
-                if g.save_scene:
-                    output.ground_scene(os.path.join(base, title + ".tscn"), godot(S), title, pic, nor, w * 3, h * 3, not S.smooth)
-                    files.append(title + ".tscn")
+                if F.scene:
+                    F.text(title + ".tscn", godot.ground_scene(title, pic, nor, w * 3, h * 3, not S.smooth))
             elif g.make == "DECAL":
                 part = decal_shot(G)
                 img, normal = paint(S, part)
                 pic, nor = save(title, img, normal)
                 l, t, w, h = part["box"]
                 one = {"offset": [l + w / 2, -(t - h / 2)], "width": w, "height": h}
-                if g.save_scene:
-                    output.decal_scene(os.path.join(base, title + ".tscn"), godot(S), title, pic, nor, one["offset"], not S.smooth)
-                    files.append(title + ".tscn")
+                if F.scene:
+                    F.text(title + ".tscn", godot.decal_scene(title, pic, nor, one["offset"], not S.smooth))
             else:
                 part, tiles, cols, rows = platform_shot(G)
                 img, normal = paint(S, part)
                 title += "_tiles"
                 pic, nor = save(title, img, normal)
                 one = {"tile_width": G.tw, "tile_height": G.th, "columns": cols, "rows": rows}
-                if g.save_scene:
-                    output.tileset(os.path.join(base, title + ".tres"), godot(S), pic, nor, G.tw, G.th, tiles, [(n, average(img))], False, g.solid)
-                    files.append(title + ".tres")
+                layer(title, S, pic, nor, G.tw, G.th, tiles, [(n, average(img))], False, g.solid)
             data["items"][title] = {"picture": pic, "normal": nor, **one}
             extra(S)
             sprite.show(context, [(img, "")], title)
-    kinds.join_files(os.path.join(base, f"{name}_ground_data.json"), data, base, files)
-    context.scene.studio_sprite.info = "\n".join([f"Finished in {clock(time.time() - started)}", f"Saved in {base}", f"{len(files)} files"] + notes)
+    data["made_from"] = sprite.made_from(context)
+    F.finish(data, join=("items",))
+    context.scene.studio_sprite.info = "\n".join([f"Finished in {clock(time.time() - started)}", f"{len(F.files)} files"] + notes + F.notes() + [f"Saved in {F.base}"])
 
 
 def repeat(part, times):
@@ -581,7 +572,7 @@ def take(context, S):
 
 
 def data_files(context):
-    return [os.path.join(sprite.base_folder(context), f"{sprite.default_name(context)}_ground_data.json")]
+    return [(sprite.base_folder(context), f"{sprite.default_name(context)}_ground_data.json")]
 
 
 JOBS["GROUND"] = dict(check=check, render=render, take=take, files=data_files, label="Render Ground")
